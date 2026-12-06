@@ -8,8 +8,8 @@ Un microservicio de telemetría y operaciones diseñado para correr en servidore
 
 1. **Cero Dependencias Externas (`zero-pip`)**:
    Implementado 100% sobre la biblioteca estándar de Python 3 (`http.server`, `sqlite3`, `subprocess`, `threading`, `socket`). No requiere `virtualenv`, `pip install` ni mantenimiento de librerías.
-2. **Huella de Memoria Minúscula (`<25 MB RSS`)**:
-   Consume apenas ~20 MB de memoria RAM real en ejecución y 0% de CPU en reposo.
+2. **Huella de Memoria Acotada (`~70 MB RSS`)**:
+   Opera con ~70 MB de RAM RSS en producción (con telemetría, Radar IT y Radar de Eventos activos) y ~0% de CPU en reposo, holgado dentro de los 3 GB de RAM del host.
 3. **Persistencia Eficiente (SQLite Time-Series)**:
    Registra muestras periódicas de hardware (CPU, RAM, temperatura y disco) en un archivo SQLite liviano (`metrics.db`). Incorpora auto-purga a los 30 días para mantener el tamaño del archivo por debajo de 5 MB.
 4. **Integración Directa con Linux & Docker**:
@@ -83,7 +83,7 @@ Un microservicio de telemetría y operaciones diseñado para correr en servidore
 | `GET` | `/api/v1/agent/download-doc?id=...&type=cv\|cover_letter` | Descarga directa del archivo PDF vectorial nativo (`application/pdf`). |
 | `POST` | `/api/v1/agent/evaluate-match` | Calcula Match Score (0-100%), justificación y missing_skills para una vacante específica. |
 | `POST` | `/api/v1/agent/evaluate-all-unscored` | Inicia en segundo plano la evaluación secuencial de todas las vacantes sin puntaje. |
-| `POST` | `/api/v1/agent/verify` | Lee el aviso real de cada oferta activa y lo analiza con Gemini 3.8 Flash (Antigravity en el PC Bridge); archiva las cerradas, full-time, fuera de CABA/GBA, que piden experiencia o título, o que no son de IT. Responde 503 si la PC está apagada. |
+| `POST` | `/api/v1/agent/verify` | Lee el aviso real de cada oferta activa y lo analiza con la cascada directa de Google Gemini (API gratuita); archiva las cerradas, full-time, fuera de CABA/GBA, que piden experiencia o título, o que no son de IT. |
 | `GET` | `/api/v1/agent/top-companies` | Estado del monitor de Empresas Top: por empresa, grupo, links oficiales (empleo / estudiantes / LinkedIn), pasantías abiertas detectadas y última revisión. |
 | `POST` | `/api/v1/agent/top-companies/scan` | Dispara en segundo plano la revisión de todas las empresas top (LinkedIn `f_C` + portales oficiales). |
 
@@ -122,7 +122,7 @@ El paquete vive junto a `api.py` y se importa de forma protegida: si falla, `/ap
   - Descarte de cargos avanzados: Semi-Senior (SSR), Senior (SR), Lead, Staff, Principal, Director o Gerente siempre; Architect / Consultant / Manager solo si no es intern (ej. `Solution Architect Intern` es valido).
   - Trainee y Primer empleo exigen ademas que el puesto sea tech; QA es valido con prioridad menor a IA / Automation.
   - El post-check de la IA valida contra el candidato original (link) y no contra la modalidad que escribe el modelo.
-* **Fuentes con estructura propia**: HiringRoom Campus (usa `job_type` real: `Pasantia` / `Full-time`), Get on Board (seniority `1 = Sin experiencia`), Computrabajo (listado server-rendered) y LinkedIn (keywords de pasantia/intern, ya que el buscador publico ignora `f_JT` / `f_E`).
+* **Fuentes con estructura propia**: HiringRoom Campus (usa `job_type` real: `Pasantia` / `Full-time`), Get on Board (seniority `1 = Sin experiencia`), Computrabajo (listado server-rendered), portal de carreras de AD-CAP y LinkedIn (keywords de pasantia/intern, ya que el buscador publico ignora `f_JT` / `f_E`).
 * **Prefiltrado Léxico, Restricción Universitaria y Ponderación (`priority_score`)**:
   - **Filtro Anti-Ruido y Anti-SSR**: Descarte automático en memoria (`NON_TECH_BLACKLIST`, `is_senior_role`, `is_full_time_only`) para erradicar puestos de jornada completa, roles intermedios (Semi-Senior), carreras no afines y botones de interfaz.
   - **Restricción Geográfica**: Descarte de puestos fuera de CABA / GBA salvo que sean 100% remotos (`OUT_OF_COUNTRY_BLACKLIST`).
@@ -132,24 +132,23 @@ El paquete vive junto a `api.py` y se importa de forma protegida: si falla, `/ap
 * **Parser Híbrido de Recuperación Regex (`parse_agent_findings_json`)**: Extracción resiliente por coincidencia estructural de objetos JSON o viñetas Markdown (`Selected Candidate`, `PUESTO: ...`, `EMPRESA: ...`) si el modelo presenta preámbulos o formatos alternativos.
 * **Enforcement de `responseMimeType: application/json`**: Obliga a los modelos de respaldo en la nube a generar JSON canónico sin Markdown exterior.
 
-### Arquitectura de Inferencia Híbrida Cero-Fricción
-El backend implementa un despachador dinámico de inferencia (`execute_hybrid_ai`) con detección automática de presencia:
-1. **Modo PC Encendida (Prioridad 1):** Delega la inferencia mediante Tailscale WireGuard a un micro-puente HTTP en la máquina de escritorio (`100.64.0.20:8099`), el cual ejecuta el CLI oficial de Google Antigravity (`agy.exe -p`) resolviendo con **Gemini 3.8 Flash (High)** a través de los canales prioritarios de Cloud Code (sin saturación 503).
-2. **Modo PC Apagada (Autonomía 24/7):** Si la PC de escritorio se encuentra apagada o suspendida, el servidor conmuta de inmediato y de forma autónoma a una cascada directa sobre la API de Google (`gemini-3.8-flash` -> `gemini-3.6-flash` -> `gemini-3.5-flash` -> `gemini-flash-lite-latest`), garantizando que el homelab nunca detenga sus tareas analíticas.
+### Arquitectura de Inferencia Directa (Zero-Billing)
+El backend implementa un despachador de inferencia (`execute_hybrid_ai`) que consulta exclusivamente la API directa de cuota gratuita de Google Gemini en cascada (`gemini-3.8-flash` -> `gemini-3.6-flash` -> `gemini-3.5-flash` -> `gemini-flash-lite-latest`), garantizando autonomía 24/7 sin depender de la PC de escritorio ni de sesiones CLI personales (el renderizado PDF vectorial en Edge sigue siendo opcional si el bridge local está disponible).
 
 ### Microservicios Complementarios en el Servidor
-* **Tex AI RAG Server (`:3050`)**: Microservicio Next.js 16 containerizado (`tex-ai`) que orquesta un sistema RAG corporativo para Adcap Grupo Financiero. Soporta inferencia multi-proveedor (Claude 3.5 Sonnet / Gemini Flash-Lite / PC Bridge), validación de políticas en Python y rate limiting de 12 req/min por cliente.
+* **Tex AI RAG Server (`:3050`)**: Microservicio Next.js 16 containerizado (`tex-ai`) que orquesta un sistema RAG corporativo. Soporta inferencia multi-proveedor, validación de políticas en Python y rate limiting de 12 req/min por cliente.
 
 ---
 
 ## Despliegue en el Servidor
 
-### 1. Ejecución Manual
+### 1. Ejecución en Producción (`~/infra/`) y Manual
+En el servidor Lenovo la API corre en `~/infra/api.py` (junto al paquete `~/infra/event_radar/`) iniciada vía `start_api.sh` con logs en `~/infra/data/api.log` y base en `~/infra/data/metrics.db`. Para pruebas locales o despliegue genérico:
 ```bash
 python3 /opt/homelab/backend/api.py
 ```
 
-### 2. Servicio del Sistema (systemd)
+### 2. Plantilla de Servicio del Sistema (systemd)
 Copiar el archivo de unidad provisto a systemd para que arranque automáticamente con el sistema y se reinicie ante fallos:
 ```bash
 sudo cp backend/homelab-api.service /etc/systemd/system/

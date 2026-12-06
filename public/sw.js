@@ -1,7 +1,5 @@
-// Service Worker para Homelab Control Pro & Radar IT PWA
-const CACHE_NAME = 'homelab-pwa-v1';
-
-self.addEventListener('install', (event) => {
+// Service Worker para Homelab Control & Radar IT PWA
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
@@ -22,7 +20,7 @@ self.addEventListener('push', (event) => {
   if (event.data) {
     try {
       data = Object.assign(data, event.data.json());
-    } catch (e) {
+    } catch {
       data.body = event.data.text();
     }
   }

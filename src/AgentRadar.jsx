@@ -1,9 +1,15 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
-  Radar, MapPin, Sparkles, RefreshCw, Search, Plus, Check, ShieldCheck, AlertCircle, X, Sliders, ArrowUpRight, Send, Trash2, Undo2, FileText, Download, Copy, Printer, Edit3, Eye, Save
+  MapPin, RefreshCw, Plus, Check, ShieldCheck, AlertCircle, X, Sliders,
+  ArrowUpRight, Send, Trash2, Undo2, FileText, Download, Copy, Printer,
+  Edit3, Eye, Save, Building2, Globe, Briefcase, Radar
 } from "lucide-react";
+import {
+  PageHeader, SearchFilterBar, FeedCard, MetricTile, StatusBadge,
+  ActionButton, EmptyState, ErrorState, SkeletonGrid, NoticeBanner
+} from "./components/ui/index.js";
+import { fetchJson, formatApiError } from "./utils/polling.js";
 
-// Sanitizer to repair broken accents and encodings (e.g. Pasant?as -> Pasantías)
 const cleanText = (str) => {
   if (!str || typeof str !== "string") return "";
   return str
@@ -23,70 +29,48 @@ const cleanText = (str) => {
 
 const isTopFinding = (f) => (f.is_top || (f.modality || "").startsWith("TOP") ? 1 : 0);
 
+const EMPTY_STATS = {
+  total_scraped: 0,
+  unread_count: 0,
+  applied_count: 0,
+  rejected_count: 0,
+  pending_count: 0,
+  active_targets_count: 0,
+};
+
 export default function AgentRadar() {
   const [findings, setFindings] = useState([]);
   const [targets, setTargets] = useState([]);
-  const [stats, setStats] = useState({
-    total_scraped: 0,
-    unread_count: 0,
-    applied_count: 0,
-    rejected_count: 0,
-    pending_count: 0,
-    active_targets_count: 0
-  });
+  const [stats, setStats] = useState(EMPTY_STATS);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [reloadTick, setReloadTick] = useState(0);
+
   const [scanning, setScanning] = useState(false);
-  const [scanResult, setScanResult] = useState(null);
-  const [filter, setFilter] = useState("new"); // "new" | "applied" | "top"
+  const [notice, setNotice] = useState(null);
+  const [filter, setFilter] = useState("new"); // "new" | "top" | "applied"
   const [appliedTopOnly, setAppliedTopOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [showTargetsModal, setShowTargetsModal] = useState(false);
   const [topMonitor, setTopMonitor] = useState({ total: 0, last_scan: 0, scanning: false });
 
-  const fetchTopMonitor = async () => {
-    try {
-      const res = await fetch("/api/v1/agent/top-companies");
-      if (res.ok) {
-        const d = await res.json();
-        setTopMonitor({ total: (d.companies || []).length, last_scan: d.last_scan || 0, scanning: !!d.scanning });
-        return !!d.scanning;
-      }
-    } catch (err) {
-      void err;
-    }
-    return false;
-  };
+  // Descarte reversible con ventana de 5s antes de enviar /archive
+  const [pendingDiscard, setPendingDiscard] = useState(null); // { item, timerId }
+  const pendingDiscardRef = useRef(null);
 
-  const handleTopScan = async () => {
-    setTopMonitor(prev => ({ ...prev, scanning: true }));
-    try {
-      await fetch("/api/v1/agent/top-companies/scan", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    } catch (err) {
-      void err;
-    }
-    // Refresca hasta que termine y recarga las ofertas
-    const poll = setInterval(async () => {
-      const still = await fetchTopMonitor();
-      if (!still) {
-        clearInterval(poll);
-        fetchData();
-      }
-    }, 15000);
-  };
+  // Verificador
+  const [verifying, setVerifying] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState("");
 
-  useEffect(() => {
-    if (filter === "top") fetchTopMonitor();
-  }, [filter]);
-  
-  // Document Generation Modal state
+  // Modal de documentos (CV / Cover Letter)
   const [docModal, setDocModal] = useState({
     isOpen: false,
     finding: null,
-    docType: "cv", // "cv" | "cover_letter"
+    docType: "cv",
     language: "auto",
     loading: false,
     error: null,
-    docData: null
+    docData: null,
   });
   const [isEditingDoc, setIsEditingDoc] = useState(false);
   const [editableHtml, setEditableHtml] = useState("");
@@ -95,298 +79,445 @@ export default function AgentRadar() {
   const [copiedText, setCopiedText] = useState(false);
   const iframeRef = useRef(null);
 
-  // Add target form
+  // Form nuevo portal
   const [newTargetName, setNewTargetName] = useState("");
   const [newTargetUrl, setNewTargetUrl] = useState("");
   const [newTargetCriteria, setNewTargetCriteria] = useState("");
-  const [newTargetCategory, setNewTargetCategory] = useState("Bolsa Universitaria / IT");
   const [isAddingTarget, setIsAddingTarget] = useState(false);
 
-  useEffect(() => {
-    fetchData();
+  // Refs de intervalos para cleanup seguro al desmontar
+  const scanPollRef = useRef(null);
+  const topPollRef = useRef(null);
+  const verifyPollRef = useRef(null);
+  const aliveRef = useRef(true);
+
+  const clearPoll = (ref) => {
+    if (ref.current) {
+      clearInterval(ref.current);
+      ref.current = null;
+    }
+  };
+
+  const commitArchive = useCallback(async (id) => {
+    try {
+      await fetchJson("/api/v1/agent/archive", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+    } catch {
+      // Silencioso al desmontar; en vivo se maneja en la accion
+    }
   }, []);
 
-  const fetchData = async () => {
-    try {
-      setLoading(true);
-      const [resFindings, resTargets] = await Promise.all([
-        fetch("/api/v1/agent/findings?limit=300"),
-        fetch("/api/v1/agent/targets")
-      ]);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      clearPoll(scanPollRef);
+      clearPoll(topPollRef);
+      clearPoll(verifyPollRef);
+      if (pendingDiscardRef.current) {
+        clearTimeout(pendingDiscardRef.current.timerId);
+        commitArchive(pendingDiscardRef.current.item.id);
+        pendingDiscardRef.current = null;
+      }
+    };
+  }, [commitArchive]);
 
-      if (resFindings.ok) {
-        const data = await resFindings.json();
-        const list = data.findings || [];
+  // Escape cierra modales
+  useEffect(() => {
+    if (!showTargetsModal && !docModal.isOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        if (docModal.isOpen) setDocModal((prev) => ({ ...prev, isOpen: false }));
+        else if (showTargetsModal) setShowTargetsModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showTargetsModal, docModal.isOpen]);
+
+  // Carga inicial + recargas controladas con AbortController
+  useEffect(() => {
+    const ctrl = new AbortController();
+
+    const load = async () => {
+      try {
+        const [resFindings, resTargets] = await Promise.all([
+          fetchJson("/api/v1/agent/findings?limit=300", { signal: ctrl.signal }),
+          fetchJson("/api/v1/agent/targets", { signal: ctrl.signal }),
+        ]);
+
+        if (!resFindings.ok) {
+          throw new Error(formatApiError(resFindings.status, resFindings.data));
+        }
+
+        const fData = resFindings.data || {};
+        const list = Array.isArray(fData.findings) ? fData.findings : [];
+        const tList = resTargets.ok && Array.isArray(resTargets.data?.targets)
+          ? resTargets.data.targets
+          : [];
+
         setFindings(list);
+        setTargets(tList);
 
-        if (data.stats) {
-          setStats(data.stats);
-        } else {
-          const applied = list.filter(f => f.is_applied).length;
-          const rejected = list.filter(f => f.is_applied && f.is_rejected).length;
+        if (fData.stats) {
           setStats({
-            total_scraped: data.total_count ?? list.length,
-            unread_count: data.unread_count ?? list.filter(f => !f.is_read).length,
+            ...fData.stats,
+            active_targets_count: tList.filter((t) => t.active).length,
+          });
+        } else {
+          const applied = list.filter((f) => f.is_applied).length;
+          const rejected = list.filter((f) => f.is_applied && f.is_rejected).length;
+          setStats({
+            total_scraped: fData.total_count ?? list.length,
+            unread_count: fData.unread_count ?? list.filter((f) => !f.is_read).length,
             applied_count: applied,
             rejected_count: rejected,
             pending_count: Math.max(0, applied - rejected),
-            active_targets_count: 0
+            active_targets_count: tList.filter((t) => t.active).length,
           });
         }
+        setError(null);
+      } catch (err) {
+        if (err.name === "AbortError") return;
+        setError(err.message || "No se pudo conectar con Radar IT.");
+      } finally {
+        if (!ctrl.signal.aborted) setLoading(false);
       }
+    };
 
-      if (resTargets.ok) {
-        const data = await resTargets.json();
-        const tList = data.targets || [];
-        setTargets(tList);
-        setStats(prev => ({
-          ...prev,
-          active_targets_count: tList.filter(t => t.active).length
-        }));
+    load();
+    return () => ctrl.abort();
+  }, [reloadTick]);
+
+  const triggerReload = () => setReloadTick((v) => v + 1);
+
+  const fetchTopMonitor = useCallback(async (signal) => {
+    try {
+      const res = await fetchJson("/api/v1/agent/top-companies", { signal });
+      if (res.ok && res.data && aliveRef.current) {
+        setTopMonitor({
+          total: (res.data.companies || []).length,
+          last_scan: res.data.last_scan || 0,
+          scanning: Boolean(res.data.scanning),
+        });
+        return Boolean(res.data.scanning);
       }
-    } catch (err) {
-      console.error("Error al cargar datos del Radar IT:", err);
-    } finally {
-      setLoading(false);
+    } catch {
+      return false;
     }
+    return false;
+  }, []);
+
+  useEffect(() => {
+    if (filter !== "top") return undefined;
+    const ctrl = new AbortController();
+    fetchJson("/api/v1/agent/top-companies", { signal: ctrl.signal })
+      .then((res) => {
+        if (res.ok && res.data && aliveRef.current) {
+          setTopMonitor({
+            total: (res.data.companies || []).length,
+            last_scan: res.data.last_scan || 0,
+            scanning: Boolean(res.data.scanning),
+          });
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [filter]);
+
+  const handleTopScan = async () => {
+    setTopMonitor((prev) => ({ ...prev, scanning: true }));
+    try {
+      await fetchJson("/api/v1/agent/top-companies/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+    } catch {
+      // Sigue chequeo de estado
+    }
+    clearPoll(topPollRef);
+    topPollRef.current = setInterval(async () => {
+      const still = await fetchTopMonitor();
+      if (!still) {
+        clearPoll(topPollRef);
+        triggerReload();
+      }
+    }, 15000);
   };
 
   const handleRunScan = async (targetId = null) => {
     if (scanning) return;
+    setScanning(true);
+    setNotice(null);
     try {
-      setScanning(true);
-      setScanResult(null);
-
-      const res = await fetch("/api/v1/agent/run", {
+      const res = await fetchJson("/api/v1/agent/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(targetId ? { target_id: targetId, force: true } : { force: true })
+        body: JSON.stringify(targetId ? { target_id: targetId, force: true } : { force: true }),
       });
 
-      if (!res.ok) {
-        throw new Error(`Error en el servidor (código HTTP ${res.status}).`);
-      }
+      if (!res.ok) throw new Error(formatApiError(res.status, res.data));
+      const data = res.data || {};
 
-      const data = await res.json();
-
-      // If backend started task in background, poll /api/v1/agent/status until complete
       if (data.status === "started" || data.scanning) {
         let attempts = 0;
-        const maxAttempts = 40; // 40 * 2.5s = 100s max polling limit
-        const pollInterval = setInterval(async () => {
+        const maxAttempts = 40;
+        clearPoll(scanPollRef);
+        scanPollRef.current = setInterval(async () => {
           attempts += 1;
           try {
-            const stRes = await fetch("/api/v1/agent/status");
-            if (stRes.ok) {
-              const stData = await stRes.json();
-              if (!stData.scanning || attempts >= maxAttempts) {
-                clearInterval(pollInterval);
-                setScanning(false);
-                setScanResult(stData.last_result || { status: "ok", new_findings: 0 });
-                await fetchData();
-              }
+            const stRes = await fetchJson("/api/v1/agent/status");
+            if (stRes.ok && stRes.data && (!stRes.data.scanning || attempts >= maxAttempts)) {
+              clearPoll(scanPollRef);
+              if (!aliveRef.current) return;
+              setScanning(false);
+              const lr = stRes.data.last_result;
+              setNotice({
+                tone: lr?.status === "error" ? "danger" : "success",
+                text:
+                  lr?.status === "error"
+                    ? `Error en el rastreo: ${lr.message || "fallo de conexión"}`
+                    : `Rastreo completado: ${lr?.new_findings ?? 0} ofertas nuevas.`,
+              });
+              triggerReload();
             }
-          } catch (pollErr) {
-            console.warn("Error en sondeo de estado de rastreo:", pollErr);
+          } catch {
+            // Reintenta en el proximo tick
           }
         }, 2500);
       } else {
-        setScanResult(data);
         setScanning(false);
-        await fetchData();
+        setNotice({
+          tone: data.status === "error" ? "danger" : "success",
+          text:
+            data.status === "error"
+              ? `Error en el rastreo: ${data.message || "fallo de conexión"}`
+              : `Rastreo completado: ${data.new_findings ?? 0} ofertas nuevas.`,
+        });
+        triggerReload();
       }
     } catch (err) {
-      console.error("Error al ejecutar scraper:", err);
-      setScanResult({ status: "error", message: err.message || "Fallo de conexión al ejecutar rastreo." });
+      setNotice({ tone: "danger", text: `No se pudo iniciar el rastreo: ${err.message}` });
       setScanning(false);
     }
   };
 
   const handleApply = async (id) => {
-    try {
-      const res = await fetch("/api/v1/agent/apply", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        setFindings(prev => prev.map(f => f.id === id ? { ...f, is_applied: true, is_read: true, is_rejected: false } : f));
-        setStats(prev => ({
-          ...prev,
-          applied_count: prev.applied_count + 1,
-          pending_count: prev.pending_count + 1,
-          unread_count: Math.max(0, prev.unread_count - 1)
-        }));
-      }
-    } catch (err) {
-      console.error("Error al marcar como postulado:", err);
+    const res = await fetchJson("/api/v1/agent/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      setFindings((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, is_applied: true, is_read: true, is_rejected: false } : f))
+      );
+      setStats((prev) => ({
+        ...prev,
+        applied_count: prev.applied_count + 1,
+        pending_count: prev.pending_count + 1,
+        unread_count: Math.max(0, prev.unread_count - 1),
+      }));
+    } else {
+      setNotice({ tone: "danger", text: `No se pudo marcar como postulada: ${formatApiError(res.status, res.data)}` });
     }
   };
 
   const handleUnapply = async (id) => {
-    try {
-      const item = findings.find(f => f.id === id);
-      const wasRejected = item?.is_rejected;
-      const res = await fetch("/api/v1/agent/unapply", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        setFindings(prev => prev.map(f => f.id === id ? { ...f, is_applied: false, is_rejected: false } : f));
-        setStats(prev => ({
-          ...prev,
-          applied_count: Math.max(0, prev.applied_count - 1),
-          rejected_count: wasRejected ? Math.max(0, prev.rejected_count - 1) : prev.rejected_count,
-          pending_count: wasRejected ? prev.pending_count : Math.max(0, prev.pending_count - 1)
-        }));
-      }
-    } catch (err) {
-      console.error("Error al desmarcar postulación:", err);
+    const item = findings.find((f) => f.id === id);
+    const wasRejected = item?.is_rejected;
+    const res = await fetchJson("/api/v1/agent/unapply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      setFindings((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, is_applied: false, is_rejected: false } : f))
+      );
+      setStats((prev) => ({
+        ...prev,
+        applied_count: Math.max(0, prev.applied_count - 1),
+        rejected_count: wasRejected ? Math.max(0, prev.rejected_count - 1) : prev.rejected_count,
+        pending_count: wasRejected ? prev.pending_count : Math.max(0, prev.pending_count - 1),
+      }));
+    } else {
+      setNotice({ tone: "danger", text: `No se pudo quitar la postulación: ${formatApiError(res.status, res.data)}` });
     }
   };
 
   const handleReject = async (id) => {
-    try {
-      const res = await fetch("/api/v1/agent/reject", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        setFindings(prev => prev.map(f => f.id === id ? { ...f, is_rejected: true, is_applied: true, is_read: true } : f));
-        setStats(prev => ({
-          ...prev,
-          rejected_count: prev.rejected_count + 1,
-          pending_count: Math.max(0, prev.pending_count - 1)
-        }));
-      }
-    } catch (err) {
-      console.error("Error al registrar rechazo:", err);
+    const res = await fetchJson("/api/v1/agent/reject", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      setFindings((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, is_rejected: true, is_applied: true, is_read: true } : f))
+      );
+      setStats((prev) => ({
+        ...prev,
+        rejected_count: prev.rejected_count + 1,
+        pending_count: Math.max(0, prev.pending_count - 1),
+      }));
     }
   };
 
   const handleUnreject = async (id) => {
-    try {
-      const res = await fetch("/api/v1/agent/unreject", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        setFindings(prev => prev.map(f => f.id === id ? { ...f, is_rejected: false } : f));
-        setStats(prev => ({
-          ...prev,
-          rejected_count: Math.max(0, prev.rejected_count - 1),
-          pending_count: prev.pending_count + 1
-        }));
-      }
-    } catch (err) {
-      console.error("Error al desmarcar rechazo:", err);
+    const res = await fetchJson("/api/v1/agent/unreject", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      setFindings((prev) => prev.map((f) => (f.id === id ? { ...f, is_rejected: false } : f)));
+      setStats((prev) => ({
+        ...prev,
+        rejected_count: Math.max(0, prev.rejected_count - 1),
+        pending_count: prev.pending_count + 1,
+      }));
     }
   };
 
-  const handleDiscard = async (id) => {
-    try {
-      const res = await fetch("/api/v1/agent/archive", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      if (res.ok) {
-        const item = findings.find(f => f.id === id);
-        setFindings(prev => prev.filter(f => f.id !== id));
-        setStats(prev => ({
-          ...prev,
-          total_scraped: Math.max(0, prev.total_scraped - 1),
-          unread_count: (!item?.is_read) ? Math.max(0, prev.unread_count - 1) : prev.unread_count,
-          applied_count: item?.is_applied ? Math.max(0, prev.applied_count - 1) : prev.applied_count,
-          rejected_count: (item?.is_applied && item?.is_rejected) ? Math.max(0, prev.rejected_count - 1) : prev.rejected_count,
-          pending_count: (item?.is_applied && !item?.is_rejected) ? Math.max(0, prev.pending_count - 1) : prev.pending_count
-        }));
-      }
-    } catch (err) {
-      console.error("Error al descartar oportunidad:", err);
+  // Descarte reversible con 5s para deshacer antes de archivar definitivamente en backend
+  const handleDiscard = (item) => {
+    if (pendingDiscardRef.current) {
+      clearTimeout(pendingDiscardRef.current.timerId);
+      commitArchive(pendingDiscardRef.current.item.id);
+      pendingDiscardRef.current = null;
     }
+
+    setFindings((prev) => prev.filter((f) => f.id !== item.id));
+    setStats((prev) => ({
+      ...prev,
+      total_scraped: Math.max(0, prev.total_scraped - 1),
+      unread_count: !item.is_read ? Math.max(0, prev.unread_count - 1) : prev.unread_count,
+      applied_count: item.is_applied ? Math.max(0, prev.applied_count - 1) : prev.applied_count,
+      rejected_count: item.is_applied && item.is_rejected ? Math.max(0, prev.rejected_count - 1) : prev.rejected_count,
+      pending_count: item.is_applied && !item.is_rejected ? Math.max(0, prev.pending_count - 1) : prev.pending_count,
+    }));
+
+    const timerId = setTimeout(async () => {
+      pendingDiscardRef.current = null;
+      if (aliveRef.current) setPendingDiscard(null);
+      await commitArchive(item.id);
+    }, 5500);
+
+    const entry = { item, timerId };
+    pendingDiscardRef.current = entry;
+    setPendingDiscard(entry);
+  };
+
+  const handleUndoDiscard = () => {
+    const entry = pendingDiscardRef.current;
+    if (!entry) return;
+    clearTimeout(entry.timerId);
+    pendingDiscardRef.current = null;
+    setPendingDiscard(null);
+    const { item } = entry;
+    setFindings((prev) => [item, ...prev.filter((f) => f.id !== item.id)]);
+    setStats((prev) => ({
+      ...prev,
+      total_scraped: prev.total_scraped + 1,
+      unread_count: !item.is_read ? prev.unread_count + 1 : prev.unread_count,
+      applied_count: item.is_applied ? prev.applied_count + 1 : prev.applied_count,
+      rejected_count: item.is_applied && item.is_rejected ? prev.rejected_count + 1 : prev.rejected_count,
+      pending_count: item.is_applied && !item.is_rejected ? prev.pending_count + 1 : prev.pending_count,
+    }));
   };
 
   const handleToggleTarget = async (id) => {
-    try {
-      const res = await fetch("/api/v1/agent/targets/toggle", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
+    const res = await fetchJson("/api/v1/agent/targets/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      setTargets((prev) => {
+        const next = prev.map((t) => (t.id === id ? { ...t, active: !t.active } : t));
+        setStats((s) => ({ ...s, active_targets_count: next.filter((t) => t.active).length }));
+        return next;
       });
-      if (res.ok) {
-        setTargets(prev => {
-          const next = prev.map(t => t.id === id ? { ...t, active: !t.active } : t);
-          setStats(s => ({ ...s, active_targets_count: next.filter(t => t.active).length }));
-          return next;
-        });
-      }
-    } catch (err) {
-      console.error("Error al cambiar target:", err);
     }
   };
 
   const handleAddTarget = async (e) => {
     e.preventDefault();
-    if (!newTargetName || !newTargetUrl) return;
-
+    if (!newTargetName.trim() || !newTargetUrl.trim()) return;
+    setIsAddingTarget(true);
     try {
-      setIsAddingTarget(true);
-      const res = await fetch("/api/v1/agent/targets", {
+      const res = await fetchJson("/api/v1/agent/targets", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: newTargetName,
-          url: newTargetUrl,
-          category: newTargetCategory,
-          criteria: newTargetCriteria || "Pasantías y empleos part-time en CABA o remoto para estudiante de ingeniería informática.",
-          interval_hours: 6
-        })
+          name: newTargetName.trim(),
+          url: newTargetUrl.trim(),
+          category: "Bolsa Universitaria / IT",
+          criteria:
+            newTargetCriteria.trim() ||
+            "Pasantías y empleos part-time en CABA o remoto para estudiante de ingeniería informática.",
+          interval_hours: 6,
+        }),
       });
       if (res.ok) {
         setNewTargetName("");
         setNewTargetUrl("");
         setNewTargetCriteria("");
-        await fetchData();
+        triggerReload();
       }
-    } catch (err) {
-      console.error("Error al crear target:", err);
     } finally {
       setIsAddingTarget(false);
     }
   };
 
+  const triggerDocGeneration = async (findingId, docType, language) => {
+    setDocModal((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const res = await fetchJson("/api/v1/agent/generate-doc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          finding_id: findingId,
+          doc_type: docType,
+          language,
+        }),
+      });
+      if (!res.ok) throw new Error(formatApiError(res.status, res.data));
+      if (res.data?.status !== "ok") throw new Error(res.data?.message || "Error al generar documento");
+      setDocModal((prev) => ({ ...prev, loading: false, docData: res.data }));
+      triggerReload();
+    } catch (err) {
+      setDocModal((prev) => ({ ...prev, loading: false, error: err.message }));
+    }
+  };
+
   const handleOpenDocModal = async (finding, docType = "cv") => {
     const lang = finding.language || "auto";
+    setIsEditingDoc(false);
     setDocModal({
       isOpen: true,
-      finding: finding,
-      docType: docType,
+      finding,
+      docType,
       language: lang,
       loading: true,
       error: null,
-      docData: null
+      docData: null,
     });
 
     try {
-      const res = await fetch(`/api/v1/agent/doc?id=${finding.id}&type=${docType}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.html) {
-          setDocModal(prev => ({
-            ...prev,
-            loading: false,
-            docData: data
-          }));
-          return;
-        }
+      const res = await fetchJson(`/api/v1/agent/doc?id=${finding.id}&type=${docType}`);
+      if (res.ok && res.data?.html) {
+        setDocModal((prev) => ({ ...prev, loading: false, docData: res.data }));
+        return;
       }
       await triggerDocGeneration(finding.id, docType, lang);
     } catch (err) {
-      setDocModal(prev => ({ ...prev, loading: false, error: err.message }));
+      setDocModal((prev) => ({ ...prev, loading: false, error: err.message }));
     }
   };
 
@@ -402,128 +533,104 @@ export default function AgentRadar() {
   const handleSaveEditedDoc = async () => {
     if (!docModal.finding?.id || !editableHtml) return;
     setSavingDoc(true);
-    setDocFeedback("Guardando y actualizando PDF...");
+    setDocFeedback("Guardando cambios...");
     try {
-      const res = await fetch("/api/v1/agent/save-doc", {
+      const res = await fetchJson("/api/v1/agent/save-doc", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           finding_id: docModal.finding.id,
           doc_type: docModal.docType,
-          html: editableHtml
-        })
+          html: editableHtml,
+        }),
       });
-      if (res.ok) {
-        const d = await res.json();
-        setDocModal(prev => ({
-          ...prev,
-          docData: {
-            ...prev.docData,
-            html: editableHtml,
-            has_pdf: d.has_pdf,
-            pdf_base64: d.pdf_base64
-          }
-        }));
-        setIsEditingDoc(false);
-        setDocFeedback("Documento y PDF guardados con éxito");
-        fetchData();
-      } else {
-        setDocFeedback("Error al guardar cambios");
-      }
+      if (!res.ok) throw new Error(formatApiError(res.status, res.data));
+      setDocModal((prev) => ({
+        ...prev,
+        docData: {
+          ...prev.docData,
+          html: editableHtml,
+          has_pdf: res.data?.has_pdf,
+          pdf_base64: res.data?.pdf_base64,
+        },
+      }));
+      setIsEditingDoc(false);
+      setDocFeedback("Documento guardado.");
+      triggerReload();
     } catch (err) {
-      setDocFeedback("Error de comunicación");
+      setDocFeedback(`Error al guardar: ${err.message}`);
     } finally {
       setSavingDoc(false);
-      setTimeout(() => setDocFeedback(null), 3000);
-    }
-  };
-
-  const triggerDocGeneration = async (findingId, docType, language) => {
-    setDocModal(prev => ({ ...prev, loading: true, error: null }));
-    try {
-      const res = await fetch("/api/v1/agent/generate-doc", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          finding_id: findingId,
-          doc_type: docType,
-          language: language
-        })
-      });
-      if (!res.ok) throw new Error(`Error en el servidor (HTTP ${res.status})`);
-      const data = await res.json();
-      if (data.status !== "ok") throw new Error(data.message || "Error al generar documento");
-      
-      setDocModal(prev => ({
-        ...prev,
-        loading: false,
-        docData: data
-      }));
-      fetchData();
-    } catch (err) {
-      setDocModal(prev => ({ ...prev, loading: false, error: err.message }));
+      setTimeout(() => {
+        if (aliveRef.current) setDocFeedback(null);
+      }, 3000);
     }
   };
 
   const handleDownloadPdf = (findingId, docType) => {
-    window.open(`/api/v1/agent/download-doc?id=${findingId}&type=${docType}`, '_blank');
+    window.open(`/api/v1/agent/download-doc?id=${findingId}&type=${docType}`, "_blank");
   };
 
   const handlePrintDoc = () => {
-    if (iframeRef.current && iframeRef.current.contentWindow) {
+    if (iframeRef.current?.contentWindow) {
       iframeRef.current.contentWindow.print();
     }
   };
 
-  const handleCopyText = () => {
+  const handleCopyText = async () => {
     if (!docModal.docData?.html) return;
     const tmp = document.createElement("div");
     tmp.innerHTML = docModal.docData.html;
     const txt = tmp.innerText || tmp.textContent || "";
-    navigator.clipboard.writeText(txt);
-    setCopiedText(true);
-    setTimeout(() => setCopiedText(false), 2000);
-  };
-
-  const [verifying, setVerifying] = useState(false);
-  const [verifyMsg, setVerifyMsg] = useState("");
-
-  // Verificador: abre el aviso real de cada oferta y Gemini 3.8 Flash (Antigravity en la PC) descarta las que no sirven
-  const handleVerifyOffers = async () => {
-    setVerifying(true);
-    setVerifyMsg("");
     try {
-      const res = await fetch("/api/v1/agent/verify", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      const d = await res.json();
-      if (!res.ok || d.status === "error") {
-        setVerifyMsg(d.message || "No se pudo iniciar la verificación");
-        setVerifying(false);
-        return;
-      }
-      setVerifyMsg("Leyendo cada aviso y analizándolo con Gemini 3.8 Flash en la PC...");
-      const poll = setInterval(async () => {
-        try {
-          const r2 = await fetch("/api/v1/agent/findings?limit=300");
-          const d2 = await r2.json();
-          if (d2.verifier && !d2.verifier.running) {
-            clearInterval(poll);
-            setVerifying(false);
-            setVerifyMsg(`Listo: ${d2.verifier.checked} ofertas revisadas, ${d2.verifier.archived} archivadas.`);
-            fetchData();
-          }
-        } catch (err) {
-          void err;
-        }
-      }, 20000);
-    } catch (err) {
-      setVerifyMsg("No se pudo iniciar la verificación");
-      setVerifying(false);
-      void err;
+      await navigator.clipboard.writeText(txt);
+      setCopiedText(true);
+      setTimeout(() => setCopiedText(false), 1800);
+    } catch {
+      setDocFeedback("No se pudo copiar el texto.");
     }
   };
 
-  // Nuevas: sin postular y no top · Empresas Top: top sin postular · Mis Postulaciones: postuladas (opcionalmente solo top)
-  const filteredFindings = findings.filter(f => {
+  const handleVerifyOffers = async () => {
+    if (verifying) return;
+    setVerifying(true);
+    setVerifyMsg("");
+    try {
+      const res = await fetchJson("/api/v1/agent/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!res.ok || res.data?.status === "error") {
+        setVerifyMsg(res.data?.message || "No se pudo iniciar la verificación.");
+        setVerifying(false);
+        return;
+      }
+      setVerifyMsg("Verificando avisos abiertos...");
+      clearPoll(verifyPollRef);
+      verifyPollRef.current = setInterval(async () => {
+        try {
+          const r2 = await fetchJson("/api/v1/agent/findings?limit=300");
+          if (r2.ok && r2.data?.verifier && !r2.data.verifier.running) {
+            clearPoll(verifyPollRef);
+            if (!aliveRef.current) return;
+            setVerifying(false);
+            setVerifyMsg(
+              `Verificación completa: ${r2.data.verifier.checked} revisadas, ${r2.data.verifier.archived} archivadas.`
+            );
+            triggerReload();
+          }
+        } catch {
+          // Reintenta en el siguiente ciclo
+        }
+      }, 20000);
+    } catch {
+      setVerifyMsg("No se pudo iniciar la verificación.");
+      setVerifying(false);
+    }
+  };
+
+  const filteredFindings = findings.filter((f) => {
     const top = isTopFinding(f);
     if (filter === "new" && (f.is_applied || top)) return false;
     if (filter === "top" && (f.is_applied || !top)) return false;
@@ -531,640 +638,599 @@ export default function AgentRadar() {
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      const combined = `${f.title} ${f.company} ${f.summary} ${f.modality} ${f.target_name}`.toLowerCase();
+      const combined = `${f.title} ${f.company} ${f.summary} ${f.modality} ${f.location} ${f.target_name}`.toLowerCase();
       if (!combined.includes(q)) return false;
     }
     return true;
   });
-  const newCount = findings.filter(f => !f.is_applied && !isTopFinding(f)).length;
-  const topCount = findings.filter(f => !f.is_applied && isTopFinding(f)).length;
+
+  const newCount = findings.filter((f) => !f.is_applied && !isTopFinding(f)).length;
+  const topCount = findings.filter((f) => !f.is_applied && isTopFinding(f)).length;
 
   return (
-    <div className="space-y-6 animate-fadeIn pb-12">
-      {/* 1. HEADER */}
-      <div className="p-4 sm:p-5 rounded-3xl bg-white/[0.05] backdrop-blur-2xl border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4 glass-shine">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-cyan-500/15 flex items-center justify-center text-cyan-400 border border-cyan-500/20">
-            <Radar className="w-5 h-5" />
-          </div>
-          <div>
-            <div className="font-bold text-white text-base">Radar IT & Pasantías</div>
-            <div className="text-xs text-white/50">Part-time y pasantías · CABA y remoto</div>
-          </div>
-        </div>
+    <div className="space-y-5">
+      <PageHeader
+        icon={Radar}
+        title="Radar IT y Pasantías"
+        subtitle="Part-time y pasantías en CABA y remoto"
+        meta={`${stats.active_targets_count || targets.filter((t) => t.active).length} portales activos`}
+        actions={
+          <>
+            <ActionButton
+              variant="primary"
+              icon={RefreshCw}
+              loading={scanning}
+              onClick={() => handleRunScan()}
+            >
+              {scanning ? "Rastreando..." : "Rastrear ahora"}
+            </ActionButton>
+            <ActionButton
+              variant="ghost"
+              icon={Sliders}
+              onClick={() => setShowTargetsModal(true)}
+            >
+              Portales ({targets.length})
+            </ActionButton>
+          </>
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => handleRunScan()}
-            disabled={scanning}
-            className="px-4 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/30 font-semibold text-xs transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
-            <span>{scanning ? "Rastreando..." : "Rastrear ahora"}</span>
-          </button>
-          <button
-            onClick={() => setShowTargetsModal(true)}
-            className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-white/80 hover:text-white border border-white/10 text-xs transition-colors flex items-center gap-1.5 cursor-pointer"
-          >
-            <Sliders className="w-3.5 h-3.5 text-white/60" />
-            <span>Portales ({targets.length})</span>
-          </button>
-        </div>
-      </div>
-
-      {scanResult && (
-        <div className={`px-4 py-3 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
-          scanResult.status === "ok"
-            ? "bg-cyan-500/10 border-cyan-500/25 text-cyan-200"
-            : "bg-rose-500/10 border-rose-500/25 text-rose-300"
-        }`}>
-          <span>
-            {scanResult.status === "ok"
-              ? `Rastreo completado: ${scanResult.new_findings} ofertas nuevas.`
-              : `Error en el rastreo: ${scanResult.message || "fallo de conexión"}`}
-          </span>
-          <button onClick={() => setScanResult(null)} className="text-white/50 hover:text-white cursor-pointer">
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+      {notice && (
+        <NoticeBanner tone={notice.tone} onClose={() => setNotice(null)}>
+          {notice.text}
+        </NoticeBanner>
       )}
 
-      {/* 2. METRICS */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        {[
-          { label: "Analizadas", value: stats.total_scraped, color: "text-white" },
-          { label: "Sin leer", value: stats.unread_count, color: "text-cyan-400" },
-          { label: "Postulaciones", value: stats.applied_count, color: "text-emerald-400" },
-          { label: "En espera", value: stats.pending_count, color: "text-white" },
-          { label: "Rechazadas", value: stats.rejected_count, color: "text-rose-400" },
-          { label: "Portales activos", value: stats.active_targets_count || targets.filter(t => t.active).length, color: "text-white" }
-        ].map(m => (
-          <div key={m.label} className="p-4 rounded-3xl bg-white/[0.05] backdrop-blur-2xl border border-white/10 text-center glass-shine">
-            <div className="text-[11px] text-white/50 uppercase font-semibold">{m.label}</div>
-            <div className={`text-2xl sm:text-3xl font-black font-mono mt-0.5 ${m.color}`}>{m.value}</div>
+      {pendingDiscard && (
+        <NoticeBanner tone="warning">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>
+              Oferta &ldquo;{cleanText(pendingDiscard.item.title)}&rdquo; archivada.
+            </span>
+            <ActionButton
+              variant="ghost"
+              icon={Undo2}
+              onClick={handleUndoDiscard}
+              className="!min-h-[34px] !py-1"
+            >
+              Deshacer
+            </ActionButton>
           </div>
-        ))}
+        </NoticeBanner>
+      )}
+
+      {/* Resumen compacto de 4 KPIs reales */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <MetricTile label="Sin leer" value={stats.unread_count} tone="accent" icon={Radar} iconTone="cyan" />
+        <MetricTile label="Postulaciones" value={stats.applied_count} tone="success" icon={Send} iconTone="emerald" />
+        <MetricTile label="En espera" value={stats.pending_count} icon={Briefcase} iconTone="sky" />
+        <MetricTile
+          label="Rechazadas"
+          value={stats.rejected_count}
+          tone={stats.rejected_count > 0 ? "danger" : "default"}
+          icon={AlertCircle}
+          iconTone="rose"
+        />
       </div>
 
-      {/* 3. FILTERS & SEARCH */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-white/[0.04] border border-white/10 overflow-x-auto no-scrollbar max-w-full">
-            {[
-              { id: "new", label: `Nuevas (${newCount})` },
-              { id: "top", label: `Empresas Top (${topCount})` },
-              { id: "applied", label: `Mis Postulaciones (${stats.applied_count})` }
-            ].map(f => (
-              <button
-                key={f.id}
-                onClick={() => setFilter(f.id)}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  filter === f.id
-                    ? "bg-cyan-500/20 text-cyan-200 border border-cyan-500/30"
-                    : "text-white/50 hover:text-white/80 hover:bg-white/5 border border-transparent"
-                }`}
+      {/* Barra unificada de pestanas, busqueda y filtros */}
+      <SearchFilterBar
+        tabs={[
+          { id: "new", label: "Nuevas", count: newCount },
+          { id: "top", label: "Empresas Top", count: topCount },
+          { id: "applied", label: "Postulaciones", count: stats.applied_count },
+        ]}
+        activeTab={filter}
+        onTabChange={setFilter}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchPlaceholder="Buscar puesto, empresa o portal..."
+        extraControls={
+          <>
+            {filter === "applied" && (
+              <ActionButton
+                variant={appliedTopOnly ? "secondary" : "ghost"}
+                onClick={() => setAppliedTopOnly((v) => !v)}
               >
-                {f.label}
-              </button>
-            ))}
-          </div>
-
-          {filter === "applied" && (
-            <button
-              onClick={() => setAppliedTopOnly(v => !v)}
-              className={`px-3 py-1.5 rounded-xl text-xs border transition-colors cursor-pointer ${
-                appliedTopOnly
-                  ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/30"
-                  : "bg-white/[0.04] text-white/60 border-white/10 hover:text-white"
-              }`}
+                Solo empresas top
+              </ActionButton>
+            )}
+            {filter === "top" && (
+              <ActionButton
+                variant="ghost"
+                icon={RefreshCw}
+                loading={topMonitor.scanning}
+                onClick={handleTopScan}
+              >
+                {topMonitor.scanning ? "Revisando..." : "Revisar empresas"}
+              </ActionButton>
+            )}
+            <ActionButton
+              variant="ghost"
+              icon={ShieldCheck}
+              loading={verifying}
+              onClick={handleVerifyOffers}
+              title="Revisa cada aviso abierto y archiva los cerrados o fuera de perfil"
             >
-              Solo empresas top
-            </button>
-          )}
+              {verifying ? "Verificando..." : "Verificar ofertas"}
+            </ActionButton>
+          </>
+        }
+      />
 
-          {filter === "top" && (
-            <button
-              onClick={handleTopScan}
-              disabled={topMonitor.scanning}
-              className="px-3 py-1.5 rounded-xl text-xs bg-white/[0.04] text-white/60 hover:text-white border border-white/10 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-              title={topMonitor.last_scan ? `Última revisión: ${new Date(topMonitor.last_scan * 1000).toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}` : ""}
-            >
-              <RefreshCw className={`w-3 h-3 text-cyan-400 ${topMonitor.scanning ? "animate-spin" : ""}`} />
-              <span>{topMonitor.scanning ? "Revisando..." : "Revisar empresas"}</span>
-            </button>
-          )}
+      {verifyMsg && (
+        <NoticeBanner tone="info" onClose={() => setVerifyMsg("")}>
+          {verifyMsg}
+        </NoticeBanner>
+      )}
 
-          <button
-            onClick={handleVerifyOffers}
-            disabled={verifying}
-            className="px-3 py-1.5 rounded-xl text-xs bg-white/[0.04] text-white/60 hover:text-white border border-white/10 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-            title="Abre el aviso real de cada oferta y descarta las cerradas, full-time, fuera de Buenos Aires o que piden experiencia"
-          >
-            <ShieldCheck className={`w-3 h-3 text-cyan-400 ${verifying ? "animate-pulse" : ""}`} />
-            <span>{verifying ? "Verificando..." : "Verificar ofertas"}</span>
-          </button>
-          {verifyMsg && <span className="text-[11px] text-white/50">{verifyMsg}</span>}
-        </div>
-
-        <div className="relative flex-1 sm:w-72 sm:max-w-xs">
-          <Search className="w-3.5 h-3.5 text-white/40 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Buscar puesto o empresa"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-3 py-2 rounded-xl bg-white/[0.04] border border-white/10 text-xs text-white placeholder-white/30 focus:outline-none focus:border-cyan-400"
-          />
-        </div>
-      </div>
-
-      {/* 4. OFFERS */}
+      {/* Listado unificado con FeedCard */}
       {loading ? (
-        <div className="p-12 text-center">
-          <RefreshCw className="w-7 h-7 text-cyan-400 animate-spin mx-auto" />
-        </div>
+        <SkeletonGrid count={4} />
+      ) : error ? (
+        <ErrorState
+          title="No se pudieron cargar las pasantías"
+          message={error}
+          onRetry={triggerReload}
+        />
       ) : filteredFindings.length === 0 ? (
-        <div className="p-12 rounded-3xl bg-white/[0.03] border border-white/10 text-center text-sm text-white/60 glass-shine">
-          {searchQuery
-            ? `Sin resultados para "${searchQuery}".`
-            : filter === "applied"
-            ? appliedTopOnly ? "No te postulaste a ninguna empresa top." : "Todavía no te postulaste a ninguna oferta."
-            : filter === "top"
-            ? "No hay ofertas nuevas de empresas top."
-            : "No hay ofertas nuevas."}
-        </div>
+        <EmptyState
+          icon={Briefcase}
+          title={
+            searchQuery
+              ? `Sin resultados para "${searchQuery}"`
+              : filter === "applied"
+              ? appliedTopOnly
+                ? "Sin postulaciones en empresas top"
+                : "Todavía no registraste postulaciones"
+              : filter === "top"
+              ? "Sin ofertas nuevas de empresas top"
+              : "No hay ofertas nuevas"
+          }
+          description={
+            searchQuery
+              ? "Probá con otro término o limpiá el filtro de búsqueda."
+              : "Podés ejecutar un rastreo manual para consultar los portales activos."
+          }
+          actionLabel={searchQuery ? "Limpiar búsqueda" : "Rastrear ahora"}
+          onAction={searchQuery ? () => setSearchQuery("") : () => handleRunScan()}
+        />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {filteredFindings.map((finding) => (
-            <div
-              key={finding.id}
-              className="p-5 rounded-3xl bg-white/[0.04] border border-white/10 hover:bg-white/[0.06] hover:border-cyan-500/30 transition-all flex flex-col justify-between glass-shine"
-            >
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full font-mono uppercase tracking-wider bg-white/[0.06] text-white/80 border border-white/15">
-                      {cleanText(finding.modality)}
-                    </span>
+          {filteredFindings.map((finding) => {
+            const metaRows = [
+              {
+                icon: Building2,
+                text: cleanText(finding.company) || "Empresa sin informar",
+                emphasis: true,
+              },
+              ...(finding.location
+                ? [{ icon: MapPin, text: cleanText(finding.location) }]
+                : []),
+              ...(finding.target_name
+                ? [{ icon: Globe, text: cleanText(finding.target_name) }]
+                : []),
+            ];
+
+            return (
+              <FeedCard
+                key={finding.id}
+                timestamp={finding.date_str}
+                title={cleanText(finding.title)}
+                summary={cleanText(finding.summary)}
+                metaRows={metaRows}
+                badges={
+                  <>
+                    <StatusBadge tone="neutral">{cleanText(finding.modality)}</StatusBadge>
                     {finding.is_applied && (
-                      finding.is_rejected ? (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full font-mono uppercase bg-rose-500/15 text-rose-300 border border-rose-500/30">
-                          Rechazada
-                        </span>
-                      ) : (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full font-mono uppercase bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                          En espera
-                        </span>
-                      )
+                      <StatusBadge tone={finding.is_rejected ? "danger" : "success"}>
+                        {finding.is_rejected ? "Rechazada" : "En espera"}
+                      </StatusBadge>
                     )}
                     {finding.verify_status === "ok" ? (
-                      <span className="text-[10px] text-white/50 flex items-center gap-1" title={finding.verify_reason || "Aviso leído y analizado"}>
-                        <ShieldCheck className="w-3 h-3 text-cyan-400" />
+                      <StatusBadge
+                        tone="info"
+                        icon={ShieldCheck}
+                        title={finding.verify_reason || "Aviso verificado"}
+                      >
                         Verificada
-                      </span>
+                      </StatusBadge>
                     ) : finding.verify_status && finding.verify_status !== "sin_leer" ? (
-                      <span className="text-[10px] text-white/50 flex items-center gap-1" title={finding.verify_reason}>
-                        <AlertCircle className="w-3 h-3" />
+                      <StatusBadge
+                        tone="warning"
+                        icon={AlertCircle}
+                        title={finding.verify_reason}
+                      >
                         {finding.verify_label}
-                      </span>
+                      </StatusBadge>
                     ) : null}
-                  </div>
-                  <span className="text-[10px] font-mono text-white/40 truncate max-w-[130px]">{finding.date_str}</span>
-                </div>
-
-                <div>
-                  <h3 className="text-sm sm:text-base font-bold text-white leading-snug">
-                    {cleanText(finding.title)}
-                  </h3>
-                  <div className="flex items-center gap-2 text-xs font-mono text-white/50 mt-1 min-w-0">
-                    <span className="text-cyan-400 font-semibold whitespace-nowrap">{cleanText(finding.company)}</span>
-                    {finding.location && (
-                      <>
-                        <span className="text-white/30">·</span>
-                        <span className="truncate min-w-0 flex items-center gap-0.5"><MapPin className="w-3 h-3 shrink-0" />{cleanText(finding.location)}</span>
-                      </>
-                    )}
-                    <span className="text-white/30">·</span>
-                    <span className="truncate min-w-0 text-white/40">{cleanText(finding.target_name)}</span>
-                  </div>
-                </div>
-
-                <p className="text-xs text-white/70 leading-relaxed line-clamp-2">
-                  {cleanText(finding.summary)}
-                </p>
-              </div>
-
-              <div className="pt-3 mt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <a
-                    href={finding.link}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold text-xs transition-colors flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <span>Ver oferta</span>
-                    <ArrowUpRight className="w-3.5 h-3.5 text-white/60" />
-                  </a>
-                  <button
-                    onClick={() => handleOpenDocModal(finding, "cv")}
-                    className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/15 text-white/90 border border-white/15 text-xs transition-colors flex items-center gap-1 cursor-pointer"
-                    title="CV personalizado en PDF"
-                  >
-                    <FileText className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>{finding.has_cv_pdf ? "Ver CV" : "CV"}</span>
-                  </button>
-                  <button
-                    onClick={() => handleOpenDocModal(finding, "cover_letter")}
-                    className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/15 text-white/90 border border-white/15 text-xs transition-colors flex items-center gap-1 cursor-pointer"
-                    title="Cover letter personalizada en PDF"
-                  >
-                    <Edit3 className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>{finding.has_cover_letter_pdf ? "Ver carta" : "Carta"}</span>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  {finding.is_applied ? (
-                    <>
-                      <button
-                        onClick={() => (finding.is_rejected ? handleUnreject(finding.id) : handleReject(finding.id))}
-                        className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/15 text-white/80 border border-white/15 text-xs transition-colors cursor-pointer"
-                        title={finding.is_rejected ? "Volver a en espera" : "Registrar que la empresa rechazó la postulación"}
-                      >
-                        {finding.is_rejected ? "Desmarcar rechazo" : "Me rechazaron"}
-                      </button>
-                      <button
-                        onClick={() => handleUnapply(finding.id)}
-                        className="p-1.5 rounded-xl bg-white/[0.04] hover:bg-white/10 border border-white/10 text-white/50 hover:text-white transition-colors cursor-pointer"
-                        title="Quitar de mis postulaciones"
-                      >
-                        <Undo2 className="w-3.5 h-3.5" />
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      onClick={() => handleApply(finding.id)}
-                      className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 text-emerald-300 text-xs font-medium transition-colors flex items-center gap-1 cursor-pointer"
-                      title="Marcar como postulado"
+                  </>
+                }
+                linksSlot={
+                  <>
+                    <a
+                      href={finding.link}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hl-btn-ghost min-h-[44px] sm:min-h-[38px] px-3.5 rounded-xl text-xs inline-flex items-center gap-1.5 transition-all"
                     >
-                      <Send className="w-3 h-3" />
-                      <span>Postularse</span>
-                    </button>
-                  )}
-                  <button
-                    onClick={() => handleDiscard(finding.id)}
-                    className="p-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/25 text-rose-400 transition-colors cursor-pointer"
-                    title="Borrar oferta"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          ))}
+                      <span>Ver oferta</span>
+                      <ArrowUpRight className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+                    </a>
+                    <ActionButton
+                      variant="ghost"
+                      icon={FileText}
+                      onClick={() => handleOpenDocModal(finding, "cv")}
+                      title="CV personalizado"
+                    >
+                      {finding.has_cv_pdf ? "Ver CV" : "CV"}
+                    </ActionButton>
+                    <ActionButton
+                      variant="ghost"
+                      icon={Edit3}
+                      onClick={() => handleOpenDocModal(finding, "cover_letter")}
+                      title="Carta de presentación personalizada"
+                    >
+                      {finding.has_cover_letter_pdf ? "Ver carta" : "Carta"}
+                    </ActionButton>
+                  </>
+                }
+                actionsSlot={
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {finding.is_applied ? (
+                        <>
+                          <ActionButton
+                            variant="ghost"
+                            onClick={() =>
+                              finding.is_rejected
+                                ? handleUnreject(finding.id)
+                                : handleReject(finding.id)
+                            }
+                          >
+                            {finding.is_rejected ? "Volver a espera" : "Me rechazaron"}
+                          </ActionButton>
+                          <ActionButton
+                            variant="ghost"
+                            size="icon"
+                            icon={Undo2}
+                            aria-label="Quitar de mis postulaciones"
+                            title="Quitar de mis postulaciones"
+                            onClick={() => handleUnapply(finding.id)}
+                          />
+                        </>
+                      ) : (
+                        <ActionButton
+                          variant="secondary"
+                          icon={Send}
+                          onClick={() => handleApply(finding.id)}
+                        >
+                          Postularse
+                        </ActionButton>
+                      )}
+                    </div>
+
+                    <ActionButton
+                      variant="danger"
+                      size="icon"
+                      icon={Trash2}
+                      aria-label={`Descartar oferta ${cleanText(finding.title)}`}
+                      title="Descartar oferta"
+                      onClick={() => handleDiscard(finding)}
+                    />
+                  </>
+                }
+              />
+            );
+          })}
         </div>
       )}
 
-      {/* 5B. DOCUMENT GENERATOR MODAL (HARVARD CV & COVER LETTER) */}
+      {/* Modal de Documentos (CV / Cover Letter) — sin amber ni purple */}
       {docModal.isOpen && docModal.finding && (
-        <div className="fixed inset-0 bg-black/85 backdrop-blur-md z-50 flex items-center justify-center p-3 sm:p-6 animate-fadeIn">
-          <div className="bg-zinc-950 border border-white/20 rounded-3xl p-5 sm:p-6 max-w-4xl w-full max-h-[94vh] flex flex-col justify-between shadow-2xl space-y-4">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-white/10 pb-4">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-mono uppercase tracking-wider text-cyan-400 font-bold flex items-center gap-1">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Documento Personalizado IA</span>
-                  </span>
-                  <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-white/10 text-white/90 font-mono font-semibold border border-white/15">
-                    {docModal.docType === "cv" ? "Formato Harvard ATS (1 Página)" : "Harvard Cover Letter"}
-                  </span>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Documento personalizado"
+          className="fixed inset-0 bg-[var(--bg-scrim)] backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-6"
+          onClick={() => setDocModal((prev) => ({ ...prev, isOpen: false }))}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="hl-glass-overlay rounded-2xl p-4 sm:p-6 max-w-4xl w-full max-h-[92vh] flex flex-col gap-4"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge tone="info">
+                    {docModal.docType === "cv" ? "CV Harvard ATS" : "Cover Letter"}
+                  </StatusBadge>
+                  {docModal.docData?.model_used && (
+                    <span className="text-xs text-[var(--text-muted)] font-mono">
+                      {docModal.docData.model_used}
+                    </span>
+                  )}
                 </div>
-                <h2 className="text-base sm:text-lg font-bold text-white mt-1">
-                  {cleanText(docModal.finding.title)} · <span className="text-cyan-400">{cleanText(docModal.finding.company)}</span>
+                <h2 className="text-base font-semibold text-[var(--text-primary)] truncate">
+                  {cleanText(docModal.finding.title)} ·{" "}
+                  <span className="text-[var(--accent-soft-text)]">
+                    {cleanText(docModal.finding.company)}
+                  </span>
                 </h2>
               </div>
 
               <button
-                onClick={() => setDocModal(prev => ({ ...prev, isOpen: false }))}
-                className="p-2 rounded-xl bg-white/5 text-white/60 hover:text-white cursor-pointer transition-all"
+                type="button"
+                onClick={() => setDocModal((prev) => ({ ...prev, isOpen: false }))}
+                aria-label="Cerrar modal de documento"
+                className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)] cursor-pointer shrink-0"
               >
-                <X className="w-5 h-5" />
+                <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
 
-            {/* Toolbar: Tabs, Language selector, Download, Copy, Print */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5 bg-white/[0.03] p-2.5 rounded-2xl border border-white/10">
-              {/* Doc type selector tabs */}
-              <div className="flex items-center gap-1 bg-black/40 p-1 rounded-xl border border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
                 <button
-                  onClick={() => {
-                    setDocModal(prev => ({ ...prev, docType: "cv" }));
-                    handleOpenDocModal(docModal.finding, "cv");
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-mono font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
+                  type="button"
+                  onClick={() => handleOpenDocModal(docModal.finding, "cv")}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-medium cursor-pointer border transition-colors ${
                     docModal.docType === "cv"
-                      ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold"
-                      : "text-white/60 hover:text-white"
+                      ? "bg-[var(--accent-soft-bg)] text-[var(--accent-soft-text)] border-[var(--accent-soft-border)]"
+                      : "text-[var(--text-secondary)] border-transparent hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <FileText className="w-3.5 h-3.5" />
-                  <span>CV Harvard</span>
+                  CV Harvard
                 </button>
                 <button
-                  onClick={() => {
-                    setDocModal(prev => ({ ...prev, docType: "cover_letter" }));
-                    handleOpenDocModal(docModal.finding, "cover_letter");
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-mono font-medium transition-all cursor-pointer flex items-center gap-1.5 ${
+                  type="button"
+                  onClick={() => handleOpenDocModal(docModal.finding, "cover_letter")}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-medium cursor-pointer border transition-colors ${
                     docModal.docType === "cover_letter"
-                      ? "bg-purple-500/20 text-purple-300 border border-purple-500/40 font-bold"
-                      : "text-white/60 hover:text-white"
+                      ? "bg-[var(--accent-soft-bg)] text-[var(--accent-soft-text)] border-[var(--accent-soft-border)]"
+                      : "text-[var(--text-secondary)] border-transparent hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Cover Letter</span>
+                  Cover Letter
                 </button>
               </div>
 
-              {/* Language Selector */}
-              <div className="flex items-center gap-1.5 text-xs font-mono">
-                <span className="text-white/40 text-[11px]">Idioma:</span>
-                <button
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ActionButton
+                  variant={docModal.docData?.language === "es" ? "secondary" : "ghost"}
                   onClick={() => triggerDocGeneration(docModal.finding.id, docModal.docType, "es")}
-                  className={`px-2.5 py-1 rounded-lg border text-xs cursor-pointer transition-all ${
-                    docModal.docData?.language === "es"
-                      ? "bg-white/20 text-white border-white/30 font-bold"
-                      : "text-white/50 border-transparent hover:text-white hover:bg-white/5"
-                  }`}
                 >
                   Español
-                </button>
-                <button
+                </ActionButton>
+                <ActionButton
+                  variant={docModal.docData?.language === "en" ? "secondary" : "ghost"}
                   onClick={() => triggerDocGeneration(docModal.finding.id, docModal.docType, "en")}
-                  className={`px-2.5 py-1 rounded-lg border text-xs cursor-pointer transition-all ${
-                    docModal.docData?.language === "en"
-                      ? "bg-white/20 text-white border-white/30 font-bold"
-                      : "text-white/50 border-transparent hover:text-white hover:bg-white/5"
-                  }`}
                 >
                   English
-                </button>
-              </div>
-
-              {/* Action Buttons */}
-              <div className="flex items-center gap-1.5">
-                {/* Botón Editar / Previsualizar */}
-                <button
+                </ActionButton>
+                <ActionButton
+                  variant={isEditingDoc ? "secondary" : "ghost"}
+                  icon={isEditingDoc ? Eye : Edit3}
+                  disabled={!docModal.docData?.html}
                   onClick={handleToggleEdit}
-                  disabled={!docModal.docData?.html}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-mono font-medium transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 border ${
-                    isEditingDoc
-                      ? "bg-amber-500/20 text-amber-300 border-amber-400/40 font-bold"
-                      : "bg-white/10 hover:bg-white/20 text-white border-white/15"
-                  }`}
-                  title={isEditingDoc ? "Volver a vista previa interactiva" : "Editar texto del documento"}
                 >
-                  {isEditingDoc ? <Eye className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5 text-amber-400" />}
-                  <span>{isEditingDoc ? "Vista Previa" : "Editar Texto"}</span>
-                </button>
-
+                  {isEditingDoc ? "Vista previa" : "Editar"}
+                </ActionButton>
                 {isEditingDoc && (
-                  <button
+                  <ActionButton
+                    variant="primary"
+                    icon={Save}
+                    loading={savingDoc}
                     onClick={handleSaveEditedDoc}
-                    disabled={savingDoc}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-mono font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-md shadow-emerald-500/20 disabled:opacity-50"
                   >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>{savingDoc ? "Guardando..." : "Guardar & Regenerar PDF"}</span>
-                  </button>
+                    Guardar
+                  </ActionButton>
                 )}
-
                 {docModal.docData?.has_pdf && !isEditingDoc && (
-                  <button
+                  <ActionButton
+                    variant="primary"
+                    icon={Download}
                     onClick={() => handleDownloadPdf(docModal.finding.id, docModal.docType)}
-                    className="px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs font-mono transition-all flex items-center gap-1.5 cursor-pointer shadow-md shadow-emerald-500/20"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Descargar PDF</span>
-                  </button>
+                    PDF
+                  </ActionButton>
                 )}
-
-                <button
+                <ActionButton
+                  variant="ghost"
+                  icon={copiedText ? Check : Copy}
+                  disabled={!docModal.docData?.html}
                   onClick={handleCopyText}
-                  disabled={!docModal.docData?.html}
-                  className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-mono text-xs transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  title="Copiar texto del documento al portapapeles"
                 >
-                  {copiedText ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedText ? "Copiado!" : "Copiar"}</span>
-                </button>
-
-                <button
+                  {copiedText ? "Copiado" : "Copiar"}
+                </ActionButton>
+                <ActionButton
+                  variant="ghost"
+                  size="icon"
+                  icon={Printer}
+                  disabled={!docModal.docData?.html}
+                  aria-label="Imprimir documento"
                   onClick={handlePrintDoc}
-                  disabled={!docModal.docData?.html}
-                  className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white/80 hover:text-white transition-all cursor-pointer disabled:opacity-50"
-                  title="Imprimir o guardar como PDF desde el navegador"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                </button>
-
-                <button
-                  onClick={() => triggerDocGeneration(docModal.finding.id, docModal.docType, docModal.language)}
-                  disabled={docModal.loading}
-                  className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white/80 hover:text-white transition-all cursor-pointer disabled:opacity-50"
-                  title="Regenerar con IA"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${docModal.loading ? 'animate-spin' : ''}`} />
-                </button>
+                />
+                <ActionButton
+                  variant="ghost"
+                  size="icon"
+                  icon={RefreshCw}
+                  loading={docModal.loading}
+                  aria-label="Regenerar documento"
+                  onClick={() =>
+                    triggerDocGeneration(docModal.finding.id, docModal.docType, docModal.language)
+                  }
+                />
               </div>
             </div>
 
-            {/* Document Preview & Edit Area */}
-            <div className="flex-1 overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/50 flex flex-col items-center justify-center min-h-[460px]">
+            {docFeedback && <NoticeBanner tone="info">{docFeedback}</NoticeBanner>}
+
+            <div className="flex-1 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex flex-col items-center justify-center min-h-[380px]">
               {docModal.loading ? (
-                <div className="text-center space-y-3 p-8">
-                  <RefreshCw className="w-8 h-8 text-cyan-400 animate-spin mx-auto" />
-                  <div className="text-sm font-bold text-white">
-                    Generando {docModal.docType === 'cv' ? 'CV Formato Harvard ATS' : 'Harvard Cover Letter'}...
+                <div className="text-center space-y-2 p-6">
+                  <RefreshCw className="w-6 h-6 text-[var(--accent-primary)] animate-spin mx-auto" aria-hidden="true" />
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Generando {docModal.docType === "cv" ? "CV" : "carta"}...
                   </div>
-                  <p className="text-xs text-white/50 max-w-md mx-auto font-mono leading-relaxed">
-                    Sintetizando tu trayectoria de Ingeniería Informática UCA, proyectos de Homelab (Linux, Docker, Python) y nivel de inglés C1, renderizando PDF vectorial sin saturación.
-                  </p>
                 </div>
               ) : docModal.error ? (
-                <div className="text-center space-y-3 p-8">
-                  <AlertCircle className="w-8 h-8 text-rose-400 mx-auto" />
-                  <div className="text-sm font-bold text-white">Error al generar documento</div>
-                  <p className="text-xs text-rose-300/80 font-mono max-w-md">{docModal.error}</p>
-                  <button
-                    onClick={() => triggerDocGeneration(docModal.finding.id, docModal.docType, docModal.language)}
-                    className="px-4 py-1.5 rounded-xl bg-white/10 text-white text-xs font-mono hover:bg-white/20 cursor-pointer"
-                  >
-                    Reintentar
-                  </button>
-                </div>
+                <ErrorState
+                  title="Error al generar documento"
+                  message={docModal.error}
+                  onRetry={() =>
+                    triggerDocGeneration(docModal.finding.id, docModal.docType, docModal.language)
+                  }
+                />
               ) : isEditingDoc ? (
-                <div className="w-full h-full p-4 flex flex-col space-y-2">
-                  <div className="flex items-center justify-between text-[11px] font-mono text-amber-300/90 pb-1">
-                    <span>Modo Edición: Modificá palabras, fechas o datos directamente. Guardar regenerará el PDF vectorial.</span>
-                    {docFeedback && <span className="text-cyan-300 font-bold animate-pulse">{docFeedback}</span>}
-                  </div>
+                <div className="w-full h-full p-3 flex flex-col gap-2">
+                  <span className="text-xs text-[var(--status-warning-fg)]">
+                    Modo edición HTML. Guardar actualiza el documento en el servidor.
+                  </span>
                   <textarea
                     value={editableHtml}
                     onChange={(e) => setEditableHtml(e.target.value)}
-                    rows={18}
-                    className="w-full flex-1 p-4 rounded-xl bg-black/60 border border-white/15 text-xs text-white/90 font-mono focus:outline-none focus:border-amber-400/60 resize-none selection:bg-amber-500/30"
+                    rows={16}
+                    className="w-full flex-1 p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-default)] text-sm font-mono text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none resize-none"
                   />
                 </div>
               ) : docModal.docData?.html ? (
                 <iframe
                   ref={iframeRef}
                   srcDoc={docModal.docData.html}
-                  className="w-full h-full min-h-[480px] max-h-[64vh] rounded-2xl bg-white shadow-inner"
-                  title="Vista Previa Documento Harvard"
+                  className="w-full h-full min-h-[420px] max-h-[60vh] rounded-xl bg-white"
+                  title="Vista previa del documento"
                 />
               ) : null}
-            </div>
-
-            {/* Footer Metadata */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-white/40 pt-1 border-t border-white/5">
-              <div className="flex items-center gap-2">
-                <span>Motor:</span>
-                <span className="text-cyan-400 font-semibold">{docModal.docData?.model_used || "Gemini 3.8 Flash (High) [PC Bridge]"}</span>
-              </div>
-              {docModal.docData?.filename && (
-                <div className="truncate max-w-[320px]">
-                  Archivo: <span className="text-white/60">{docModal.docData.filename}</span>
-                </div>
-              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* 6. CONFIGURACIÓN DE PORTALES & TARGETS MODAL */}
+      {/* Modal de Portales / Targets */}
       {showTargetsModal && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
-          <div className="bg-zinc-900 border border-white/15 rounded-3xl p-6 sm:p-8 max-w-2xl w-full max-h-[90vh] overflow-y-auto space-y-6 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-white/10 pb-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Portales de empleo"
+          className="fixed inset-0 bg-[var(--bg-scrim)] backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-6"
+          onClick={() => setShowTargetsModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="hl-glass-overlay rounded-2xl p-5 sm:p-6 max-w-2xl w-full max-h-[90vh] overflow-y-auto space-y-5"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
               <div>
-                <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                  <Sliders className="w-5 h-5 text-cyan-400" />
-                  <span>Portales de Empleo & Fuentes de Vigilancia</span>
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                  Portales de empleo ({targets.length})
                 </h2>
-                <p className="text-xs text-white/50 font-mono mt-0.5">
-                  Gestiona las bolsas de trabajo rastreadas por el agente autónomo
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Fuentes rastreadas por el agente de pasantías
                 </p>
               </div>
               <button
+                type="button"
                 onClick={() => setShowTargetsModal(false)}
-                className="p-2 rounded-xl bg-white/5 text-white/60 hover:text-white"
+                aria-label="Cerrar portales"
+                className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)] cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
 
-            {/* List of active targets */}
             <div className="space-y-3">
-              <div className="text-xs uppercase font-mono tracking-wider text-white/40">Portales Configurados:</div>
-              {targets.map(t => (
+              {targets.map((t) => (
                 <div
                   key={t.id}
-                  className="p-4 sm:p-5 rounded-2xl bg-white/[0.03] border border-white/10 flex flex-col md:flex-row md:items-center justify-between gap-3.5 sm:gap-4 overflow-hidden"
+                  className="hl-surface rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0"
                 >
-                  <div className="space-y-1 flex-1 min-w-0">
+                  <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-bold text-sm text-white truncate">{cleanText(t.name)}</span>
-                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono shrink-0 border ${
-                        t.active 
-                          ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" 
-                          : "bg-zinc-800 text-zinc-400 border-white/10"
-                      }`}>
-                        {t.active ? "Activo (Cada 6h)" : "Pausado"}
+                      <span className="font-semibold text-sm text-[var(--text-primary)] truncate">
+                        {cleanText(t.name)}
                       </span>
+                      <StatusBadge tone={t.active ? "success" : "neutral"}>
+                        {t.active ? "Activo" : "Pausado"}
+                      </StatusBadge>
                     </div>
-                    <div className="text-xs font-mono text-white/40 truncate w-full" title={t.url}>
+                    <div className="text-xs font-mono text-[var(--text-muted)] truncate" title={t.url}>
                       {t.url}
                     </div>
-                    <div className="text-[11px] text-white/60 line-clamp-2 leading-relaxed break-words">
+                    <div className="text-xs text-[var(--text-secondary)] line-clamp-2">
                       {cleanText(t.criteria)}
                     </div>
-                    <div className="text-[10px] font-mono text-cyan-400/80 flex items-center gap-1.5 pt-0.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-cyan-400/80 shrink-0" />
-                      <span className="truncate">Último escaneo: {t.last_checked_str}</span>
-                    </div>
+                    {t.last_checked_str && (
+                      <div className="text-xs text-[var(--accent-soft-text)] tabular-nums">
+                        Último escaneo: {t.last_checked_str}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0 pt-2.5 md:pt-0 border-t md:border-t-0 border-white/5 self-end md:self-center">
-                    <button
-                      type="button"
-                      onClick={() => handleRunScan(t.id)}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <ActionButton
+                      variant="secondary"
                       disabled={scanning}
-                      className="px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 font-mono text-xs border border-cyan-500/30 transition-all cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      onClick={() => handleRunScan(t.id)}
                     >
                       Escanear
-                    </button>
-                    <button
-                      type="button"
+                    </ActionButton>
+                    <ActionButton
+                      variant={t.active ? "ghost" : "success"}
                       onClick={() => handleToggleTarget(t.id)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-mono border transition-all cursor-pointer whitespace-nowrap ${
-                        t.active 
-                          ? "bg-white/5 hover:bg-white/10 border-white/10 text-white/70 hover:text-white" 
-                          : "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/30 text-emerald-300"
-                      }`}
                     >
                       {t.active ? "Pausar" : "Activar"}
-                    </button>
+                    </ActionButton>
                   </div>
                 </div>
               ))}
             </div>
 
-            {/* Add new target form */}
-            <form onSubmit={handleAddTarget} className="p-4 rounded-2xl bg-white/[0.02] border border-white/10 space-y-3">
-              <div className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Agregar Nuevo Portal o Bolsa de Trabajo</span>
+            <form
+              onSubmit={handleAddTarget}
+              className="hl-surface rounded-xl p-4 space-y-3"
+            >
+              <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                <Plus className="w-4 h-4 text-[var(--accent-primary)]" aria-hidden="true" />
+                <span>Agregar portal</span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
                   type="text"
-                  placeholder="Nombre del Portal (ej: UCA Campus)"
+                  placeholder="Nombre del portal"
                   value={newTargetName}
                   onChange={(e) => setNewTargetName(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-400"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-default)] text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
                   required
                 />
                 <input
                   type="url"
-                  placeholder="URL pública a rastrear (https://...)"
+                  placeholder="https://..."
                   value={newTargetUrl}
                   onChange={(e) => setNewTargetUrl(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-400"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-default)] text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
                   required
                 />
               </div>
 
               <textarea
-                placeholder="Criterios para la IA (ej: Pasantías y part-time en CABA para estudiante de sistemas/redes...)"
+                placeholder="Criterios de búsqueda (opcional)"
                 value={newTargetCriteria}
                 onChange={(e) => setNewTargetCriteria(e.target.value)}
                 rows={2}
-                className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-400"
+                className="w-full p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-default)] text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
               />
 
               <div className="flex justify-end">
-                <button
+                <ActionButton
                   type="submit"
-                  disabled={isAddingTarget}
-                  className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black font-bold text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  variant="primary"
+                  icon={Plus}
+                  loading={isAddingTarget}
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>{isAddingTarget ? "Guardando..." : "Guardar Portal"}</span>
-                </button>
+                  {isAddingTarget ? "Guardando..." : "Guardar portal"}
+                </ActionButton>
               </div>
             </form>
           </div>

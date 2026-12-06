@@ -6,8 +6,8 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
     <link rel="icon" type="image/png" sizes="48x48" href="/favicon.png" />
     <link rel="manifest" href="/manifest.json" />
-    
-    <!-- Configuración para iPhone / iOS Standalone PWA (Modo App Nativa) -->
+
+    <!-- Configuracion PWA iOS -->
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Homelab" />
@@ -19,20 +19,16 @@
     <link rel="apple-touch-icon-precomposed" href="/apple-touch-icon-precomposed.png" />
     <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/apple-touch-icon-180x180-precomposed.png" />
 
-    <!-- Colores de barra de estado y tema -->
-    <meta name="theme-color" content="#09090b" />
-    <meta name="msapplication-navbutton-color" content="#09090b" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <!-- Colores de tema -->
+    <meta name="theme-color" content="#070b10" />
+    <meta name="msapplication-navbutton-color" content="#070b10" />
 
-    <!-- Viewport adaptado a iPhone con Notch / Safe Area -->
-    <meta 
-      name="viewport" 
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" 
-    />
-    
-    <title>Homelab Pro</title>
+    <!-- Viewport responsive con safe-area y zoom habilitado (WCAG 1.4.4) -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+
+    <title>Homelab Control</title>
   </head>
-  <body class="bg-zinc-950 text-zinc-100 select-none antialiased">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

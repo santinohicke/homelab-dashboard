@@ -29,7 +29,7 @@ Una aplicación web progresiva (**PWA**) de alto impacto visual desarrollada en 
 │                           DYNAMIC ISLAND WIDGET                             │
 │       [Server Online]      ·      [4ms Latencia]      ·     [03:30 ART]     │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│ [Centro Control] [Radar IT] [Telemetría IA] [Métricas] [Seguridad] [Red] [Backups]          │
+│ [Control] [Radar IT] [Eventos] [DropZone] [IA] [Métricas] [Seguridad] [Red] [Backups] │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -100,17 +100,17 @@ Una aplicación web progresiva (**PWA**) de alto impacto visual desarrollada en 
   * Solapa "Empresas Top" con las mismas tarjetas que "Nuevas" (Ver Oferta, CV, Cover Letter, Postularse): muestra solo las ofertas de esas empresas (`is_top`, por nombre de empresa o detectadas por el monitor), más un botón "Revisar ahora".
   * Fuentes: LinkedIn filtrado por empresa (`f_C`) más los portales oficiales con API pública (Google, Amazon, JPMorgan/Oracle HCM, Workday, Lever, Greenhouse).
   * Cada pasantía IT nueva en Buenos Aires dispara una notificación push.
-* **Verificador de ofertas con Gemini 3.8 Flash (cada 3 h, con la PC prendida)**:
-  * El servidor abre el aviso real de cada oferta activa (LinkedIn guest API, Greenhouse, Workday y Oracle HCM vía API, Computrabajo, HiringRoom, etc.), extrae el texto completo y detecta avisos cerrados sin gastar IA.
-  * El texto se analiza en lotes de 3 con Gemini 3.8 Flash (High) a través del Antigravity CLI de la PC (`/infer` del PC Bridge con `--model` y `--json-schema`), que devuelve un veredicto por oferta: `ok`, `cerrada`, `full_time`, `fuera_de_zona`, `pide_experiencia`, `requiere_graduado` o `no_it`, con el motivo citado del aviso.
-  * Las que no sirven se archivan solas; las ya postuladas solo se marcan. Cada tarjeta muestra "Verificada" (con el motivo al pasar el mouse) y hay un botón "Verificar ofertas" para correrlo a mano. Con la PC apagada no hace nada.
+* **Verificador de ofertas con Gemini (cada 3 h, API directa de Google):**
+  * El servidor abre el aviso real de cada oferta activa (LinkedIn guest API, Greenhouse, Workday y Oracle HCM vía API, Computrabajo, HiringRoom, AD-CAP, etc.), extrae el texto completo y detecta avisos cerrados sin gastar IA.
+  * El texto se analiza en lotes con la cascada directa de cuota gratuita de Google Gemini (`execute_hybrid_ai`), que devuelve un veredicto por oferta: `ok`, `cerrada`, `full_time`, `fuera_de_zona`, `pide_experiencia`, `requiere_graduado` o `no_it`, con el motivo citado del aviso.
+  * Las que no sirven se archivan solas; las ya postuladas solo se marcan. Cada tarjeta muestra "Verificada" (con el motivo al pasar el mouse) y hay un botón "Verificar ofertas" para correrlo a mano.
 * **Solo CABA y Gran Buenos Aires**: `is_outside_amba()` descarta ofertas presenciales o híbridas en otras ciudades o provincias (Córdoba, Mar del Plata, La Plata, Tucumán, exterior...); las remotas se mantienen. Cada oferta guarda su ubicación (`location`) y la muestra en la tarjeta.
 * **Pipeline de Ingesta Inteligente & Priorización de Afinidades (`priority_score`)**:
   * **Filtrado Léxico Anti-Ruido**: Descarte automático en memoria (`NON_TECH_BLACKLIST`, `JUNK_TITLE_PATTERNS`) de puestos no afines (administrativos, secretarias, finanzas) y enlaces de navegación (login, cookies, términos).
   * **Clasificador de Nivel de Entrada**: `entry_level_label()` (Pasantía / Intern / Part-Time / Trainee / Primer empleo), `has_experience_requirement()`, `is_full_time_only()` e `is_senior_role()` con normalización de tildes y límites de palabra.
   * **Ponderación Técnica Ponderada**: Puntuación automática (`TECH_KEYWORDS`, coincidencia por palabra completa) que ubica al inicio de la remesa evaluada por la IA las vacantes de IA/Automation, Data, desarrollo, cloud, redes y sistemas, priorizando pasantías, intern y part-time.
   * **Concurrencia Resiliente Multihilo**: Extracción paralela en menos de 3 segundos mediante `ThreadPoolExecutor(max_workers=8)` y `as_completed(timeout=14)` con manejo tolerante de timeouts para portales lentos.
-  * **Evaluación Consolidada y Parser Tolerante a Fallos**: Lote de 25 candidatos de máxima afinidad evaluados en una sola inferencia de Gemini 3.8 Flash (`ai_bridge.py` en la PC host o nube de respaldo) con parser de recuperación por expresiones regulares a nivel de objeto (`parse_agent_findings_json`).
+  * **Evaluación Consolidada y Parser Tolerante a Fallos**: Lote de candidatos de máxima afinidad evaluados mediante la cascada directa de la API de Google Gemini (`execute_hybrid_ai`, cuota gratuita) con parser de recuperación por expresiones regulares a nivel de objeto (`parse_agent_findings_json`).
 * **Seguimiento de Postulaciones y Rechazos ("Me rechazaron")**:
   * En "Mis Postulaciones", botón de acción "Me rechazaron" que etiqueta la vacante con el badge `Rechazada` (color rubí/rosa) y opción de deshacer ("Desmarcar rechazo"), manteniéndolas en el flujo sin crear secciones redundantes.
   * Vacantes abiertas señaladas con estado `Postulado · En espera`.
@@ -189,9 +189,9 @@ Una aplicación web progresiva (**PWA**) de alto impacto visual desarrollada en 
 
 La aplicación incluye un microservicio desacoplado en `backend/api.py` diseñado para entornos de bajos recursos:
 * **Cero Librerías Externas (`zero-pip`)**: Desarrollado 100% sobre `http.server`, `sqlite3` y `subprocess`.
-* **Consumo de Memoria**: Apenas ~20 MB de RAM y 0% de CPU en reposo.
+* **Consumo de Memoria**: ~70 MB de RAM RSS en operación con telemetría, Radar IT y Radar de Eventos activos, y ~0% de CPU en reposo.
 * **Persistencia Time-Series**: Base de datos SQLite (`metrics.db`) con muestreo minuto a minuto de `/proc/stat`, `/proc/meminfo` y `/sys/class/thermal/`, con purga automática a 30 días.
-* **Inferencia Híbrida Cero-Fricción**: Despachador dinámico de IA que delega tareas analíticas al micro-puente de Antigravity CLI (`agy`) en la PC de escritorio con **Gemini 3.8 Flash (High)** cuando está encendida, conmutando de forma autónoma a la cascada directa en la nube (`gemini-3.6-flash` / `3.5`) cuando la PC está apagada.
+* **Inferencia Directa Zero-Billing**: Despachador de IA (`execute_hybrid_ai`) que consulta exclusivamente la cascada directa sobre la API de cuota gratuita de Google Gemini (`gemini-3.8-flash` -> `gemini-3.6-flash` -> `gemini-3.5-flash` -> `gemini-flash-lite-latest`), sin depender de la PC de escritorio ni de sesiones CLI personales.
 * **Operaciones Seguras**: Ejecución controlada de tareas de Docker, Tailscale status en JSON y descarga directa de snapshots comprimidos `.tar.gz`.
 
 ---
@@ -279,7 +279,7 @@ En cumplimiento estricto con las especificaciones de seguridad de Apple WebKit:
 * **Tex AI (`:3050`)**: Asistente RAG corporativo de soporte operativo, normativas e instrumentos financieros. Desarrollado con Next.js 16, TypeScript, Python y Docker.
 * **AlertAR**: Sistema de ciudad inteligente para monitoreo urbano y prevencion de anegamientos en pasos bajo nivel vehiculares con microcontroladores ESP32, FreeRTOS, backend Flask REST API, almacenamiento SQLite y resiliencia ante cortes de red.
 * **UCA MCP**: Servidor Model Context Protocol (MCP) open source para conexion segura de asistentes de inteligencia artificial (Claude, Cursor, Gemini) con plataformas institucionales universitarias, utilizando cifrado de credenciales en el llavero nativo del sistema operativo.
-* **Radar Laboral IT & Generador de Documentos Harvard**: Sistema autonomo de rastreo y filtrado de vacantes para perfiles Junior, Trainee, Pasantia y Part-Time, con deduplicacion canonica de URLs y generador de CVs y Cover Letters adaptados por rol. Asistente RAG corporativo de soporte operativo, normativas (AML/KYC, CNV, UIF) e instrumentos de mercado (Dólar MEP/CCL, Cauciones bursátiles, CEDEARs) para **Adcap Grupo Financiero**. Desarrollado con Next.js 16 App Router, TypeScript, motor híbrido LLM (Anthropic Claude 3.5 Sonnet y Google Gemini) y suite de ingesta/auditoría en Python. Desplegado en Docker container (`tex-ai-tex-ai:latest`) en red interna con healthcheck automático.
+* **Radar Laboral IT & Generador de Documentos Harvard**: Sistema autónomo de rastreo y filtrado de vacantes de primera oportunidad IT (Pasantía, Intern, Part-Time y Trainee en CABA/GBA o remoto, incluyendo portales universitarios, LinkedIn, Get on Board, Computrabajo y AD-CAP), con deduplicación canónica de URLs y generador de CVs y Cover Letters adaptados por rol.
 
 ---
 

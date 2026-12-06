@@ -1,6 +1,6 @@
 # Arquitectura de Red & Topología del Homelab
 
-Este documento describe en profundidad el diseño de red, el flujo de paquetes de datos y el modelo de segmentación utilizado en el Homelab.
+Este documento describe el diseño de red, el flujo de tráfico y el modelo de segmentación utilizado en el Homelab (con direcciones IP sanitizadas en rangos de documentación).
 
 ---
 
@@ -14,17 +14,18 @@ flowchart TD
     end
 
     subgraph LAN ["Red Local Residencial (192.168.1.0/24)"]
-        Router["Router Gateway GPON (192.168.1.1)"]
-        WiFiClients["Dispositivos Familiares (WiFi 5 GHz / 2.4 GHz)"]
-        HostPC["Workstation / Notebook (Ethernet / WiFi)"]
+        Router["Router Gateway (192.168.1.1)"]
+        WiFiClients["Dispositivos Domésticos (WiFi)"]
+        HostPC["Workstation / Notebook (WiFi)"]
     end
 
-    subgraph Host ["Lenovo ThinkCentre M93p Tiny (192.168.1.100)"]
+    subgraph Host ["Lenovo Server Headless — Ubuntu 22.04 LTS (192.168.1.100)"]
         UFW["Firewall UFW & Fail2ban"]
-        PiHole["Pi-hole DNS (:53)"]
+        PiHole["Pi-hole FTL DNS (:53 / :8080)"]
+        MicroAPI["Micro-API Python stdlib (:8088)"]
 
         subgraph DockerBridge ["Docker Virtual Bridge (172.20.0.0/16)"]
-            NPM["Nginx Proxy Manager (:80 / :443)"]
+            NPM["Nginx Proxy Manager (:80 / :443 / :81)"]
             Dashboard["Homelab Dashboard Web (:3000)"]
             Vaultwarden["Vaultwarden Bóveda Cifrada (:8085)"]
             Kuma["Uptime Kuma SLA Monitor (:3001)"]
@@ -40,11 +41,12 @@ flowchart TD
     Tailscale --> UFW
     WiFiClients -->|DNS Queries :53| PiHole
     HostPC -->|Tráfico LAN HTTP/S :443| NPM
-    Router -->|Enlace Gigabit Cat6| UFW
+    Router -->|Enlace Wi-Fi wlp3s0| UFW
 
     UFW --> NPM
     PiHole -->|Resolución Local *.homelab.local| NPM
     NPM -->|Ruteo Interno Proxy| Dashboard
+    Dashboard -->|/api/v1/*| MicroAPI
     NPM -->|Ruteo Interno Proxy| Vaultwarden
     NPM -->|Ruteo Interno Proxy| Kuma
     NPM -->|Ruteo Interno Proxy| Portainer
@@ -55,14 +57,14 @@ flowchart TD
 
 ## 2. Segmentación de Red
 
-| Red / Subred | Tipo | Propósito | Rango de IPs |
+| Red / Subred | Tipo | Propósito | Rango de IPs (ejemplo) |
 | :--- | :--- | :--- | :--- |
-| **LAN Primaria** | Física (Cat6 / 802.11ac) | Dispositivos del hogar y servidor físico | `192.168.1.0/24` |
+| **LAN Primaria** | Wi-Fi 2.4 GHz (`wlp3s0`) | Dispositivos del hogar y servidor físico | `192.168.1.0/24` |
 | **Docker Bridge** | Virtual (Bridge) | Aislamiento entre contenedores de infraestructura | `172.20.0.0/16` |
-| **Tailscale Mesh** | Overlay (WireGuard) | Conexión remota cifrada punto a punto sin abrir puertos WAN | `100.64.0.0/10` |
+| **Tailscale Mesh** | Overlay (WireGuard, `tailscale0`) | Conexión remota cifrada punto a punto sin abrir puertos WAN | `100.64.0.0/10` |
 
 ---
 
 ## 3. Resolución de Nombres (DNS Split-Horizon)
-* **Localmente**: Pi-hole intercepta consultas DNS para `*.homelab.local` y responde directamente con la IP interna del servidor (`192.168.1.100`), evitando loopback routing innecesario en el router.
-* **Remotamente**: Tailscale MagicDNS resuelve el nombre de host de la máquina (`homelab-node-01.tailscale.net`) dentro de la VPN WireGuard.
+* **Localmente:** Pi-hole FTL intercepta consultas DNS para `*.homelab.local` y responde con la IP interna del servidor (`192.168.1.100`).
+* **Remotamente:** Tailscale MagicDNS resuelve el host (`homelab.tailnet-example.ts.net`) dentro de la malla WireGuard.

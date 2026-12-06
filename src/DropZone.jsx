@@ -1,319 +1,353 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useRef, useCallback } from "react";
 import {
-  Share2, UploadCloud, Copy, Check, File, Trash2, Smartphone,
-  Laptop, ArrowDown, ArrowUp, Send, RefreshCw, FileText, Download,
-  CheckCircle2, Clock, HardDrive, Shield
+  Share2, UploadCloud, Copy, Check, File, Trash2, Send,
+  RefreshCw, FileText, Download, Clock
 } from "lucide-react";
+import {
+  PageHeader, ActionButton, StatusBadge, EmptyState, ErrorState, NoticeBanner
+} from "./components/ui/index.js";
+import { fetchJson, formatApiError, useVisibilityPolling } from "./utils/polling.js";
+
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+function getDeviceLabel() {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (/Android/i.test(ua)) return "Android";
+  if (/Windows/i.test(ua)) return "Windows";
+  if (/Macintosh/i.test(ua)) return "Mac";
+  return "Navegador web";
+}
+
+function formatSize(bytes) {
+  if (!bytes) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export default function DropZone() {
   const [items, setItems] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
   const [textInput, setTextInput] = useState("");
   const [sendingText, setSendingText] = useState(false);
   const [copiedId, setCopiedId] = useState(null);
   const [uploading, setUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(null);
+  const [uploadStatus, setUploadStatus] = useState("");
+  const [isDragOver, setIsDragOver] = useState(false);
   const [feedback, setFeedback] = useState(null);
 
   const fileInputRef = useRef(null);
 
-  // Detect user agent for device label
-  const getDeviceLabel = () => {
-    const ua = navigator.userAgent;
-    if (/iPhone/i.test(ua)) return "iPhone 11";
-    if (/iPad/i.test(ua)) return "iPad";
-    if (/Android/i.test(ua)) return "Android";
-    if (/Windows/i.test(ua)) return "PC Windows (HP 250)";
-    if (/Macintosh/i.test(ua)) return "MacBook";
-    return "Navegador Web";
-  };
-
-  const fetchItems = async () => {
+  const loadItems = useCallback(async (signal) => {
     try {
-      const res = await fetch("/api/v1/dropzone/items");
-      if (res.ok) {
-        const d = await res.json();
-        setItems(d.items || []);
+      const res = await fetchJson("/api/v1/dropzone/items", { signal });
+      if (!res.ok) {
+        setError(formatApiError(res.status, res.data));
+        setLoading(false);
+        return;
       }
-    } catch (e) {
-      console.error(e);
+      setItems(Array.isArray(res.data?.items) ? res.data.items : []);
+      setError(null);
+      setLoading(false);
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      setError("No se pudo conectar con DropZone.");
+      setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchItems();
-    const intv = setInterval(fetchItems, 4000);
-    return () => clearInterval(intv);
   }, []);
+
+  useVisibilityPolling(loadItems, 6000, true);
 
   const handleSendText = async (e) => {
     if (e) e.preventDefault();
     if (!textInput.trim() || sendingText) return;
     setSendingText(true);
+    setFeedback(null);
     try {
-      const res = await fetch("/api/v1/dropzone/text", {
+      const res = await fetchJson("/api/v1/dropzone/text", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: textInput.trim(),
-          sender: getDeviceLabel()
-        })
+          sender: getDeviceLabel(),
+        }),
       });
-      if (res.ok) {
-        setTextInput("");
-        setFeedback("Texto compartido en el portapapeles del Homelab");
-        await fetchItems();
-      }
+      if (!res.ok) throw new Error(formatApiError(res.status, res.data));
+      setTextInput("");
+      setFeedback({ tone: "success", text: "Texto compartido en el portapapeles." });
+      loadItems();
     } catch (err) {
-      setFeedback("Error al enviar texto");
+      setFeedback({ tone: "danger", text: `Error al enviar texto: ${err.message}` });
     } finally {
       setSendingText(false);
-      setTimeout(() => setFeedback(null), 3000);
     }
   };
 
-  const handleFileUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const uploadFile = async (file) => {
+    if (!file || uploading) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setFeedback({
+        tone: "danger",
+        text: `El archivo "${file.name}" (${formatSize(file.size)}) supera el límite de 25 MB.`,
+      });
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
 
     setUploading(true);
-    setUploadProgress(`Leyendo ${file.name}...`);
+    setFeedback(null);
+    setUploadStatus(`Leyendo ${file.name} (${formatSize(file.size)})...`);
 
     try {
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const base64Data = reader.result.split(",")[1];
-        setUploadProgress(`Transfiriendo ${file.name} (${(file.size / 1024).toFixed(1)} KB)...`);
-        
-        const res = await fetch("/api/v1/dropzone/upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            filename: file.name,
-            content_base64: base64Data,
-            sender: getDeviceLabel()
-          })
-        });
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Error al leer el archivo local."));
+        reader.readAsDataURL(file);
+      });
 
-        if (res.ok) {
-          const d = await res.json();
-          setFeedback(d.message || "Archivo recibido con éxito");
-          await fetchItems();
-        } else {
-          setFeedback("Error al guardar archivo en el servidor");
-        }
-        setUploading(false);
-        setUploadProgress(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-      };
-      reader.readAsDataURL(file);
+      const base64Data = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+      setUploadStatus(`Subiendo ${file.name} (${formatSize(file.size)})...`);
+
+      const res = await fetchJson("/api/v1/dropzone/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: file.name,
+          content_base64: base64Data,
+          sender: getDeviceLabel(),
+        }),
+      });
+
+      if (!res.ok) throw new Error(formatApiError(res.status, res.data));
+      setFeedback({ tone: "success", text: res.data?.message || `Archivo "${file.name}" subido.` });
+      loadItems();
     } catch (err) {
-      console.error(err);
-      setFeedback("Error al procesar archivo");
+      setFeedback({ tone: "danger", text: `Error al subir archivo: ${err.message}` });
+    } finally {
       setUploading(false);
-      setUploadProgress(null);
+      setUploadStatus("");
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
-    setTimeout(() => setFeedback(null), 3500);
   };
 
-  const handleCopyText = (id, text) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+  const handleFileChange = (e) => {
+    const file = e.target.files?.[0];
+    if (file) uploadFile(file);
+  };
+
+  const handleDragOver = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDragOver) setIsDragOver(true);
+  };
+
+  const handleDragLeave = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(false);
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) uploadFile(file);
+  };
+
+  const handleCopyText = async (id, text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1800);
+    } catch {
+      setFeedback({ tone: "danger", text: "No se pudo copiar al portapapeles." });
+    }
   };
 
   const handleDelete = async (id) => {
+    setFeedback(null);
     try {
-      const res = await fetch("/api/v1/dropzone/delete", {
+      const res = await fetchJson("/api/v1/dropzone/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
+        body: JSON.stringify({ id }),
       });
-      if (res.ok) {
-        await fetchItems();
-      }
-    } catch (e) {
-      console.error(e);
+      if (!res.ok) throw new Error(formatApiError(res.status, res.data));
+      setItems((prev) => prev.filter((item) => item.id !== id));
+    } catch (err) {
+      setFeedback({ tone: "danger", text: `No se pudo eliminar: ${err.message}` });
     }
   };
 
-  const formatSize = (bytes) => {
-    if (!bytes) return "0 B";
-    if (bytes < 1024) return bytes + " B";
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-    return (bytes / (1024 * 1024)).toFixed(2) + " MB";
-  };
-
   return (
-    <div className="space-y-6 animate-fadeIn">
-      {/* HEADER SECTION */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-5 sm:p-6 rounded-3xl bg-white/[0.05] backdrop-blur-2xl border border-white/10 glass-shine">
-        <div className="flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-2xl bg-cyan-500/15 flex items-center justify-center text-cyan-400 border border-cyan-500/20 shrink-0">
-            <Share2 className="w-6 h-6" />
-          </div>
-          <div>
-            <div className="font-bold text-white text-base flex items-center gap-2">
-              <span>DropZone Privado & Portapapeles Universal</span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">
-                P2P Gigabit LAN
-              </span>
-            </div>
-            <div className="text-xs text-white/50 font-mono mt-0.5">
-              Alternativa soberana a AirDrop para transferir archivos y texto entre PC y iPhone sin nubes externas
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {feedback && (
-            <span className="text-xs font-mono px-3 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 animate-pulse">
-              {feedback}
-            </span>
-          )}
-          <button
-            onClick={fetchItems}
-            className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/70 hover:text-white transition-all cursor-pointer"
-            title="Refrescar lista"
+    <div className="space-y-6">
+      <PageHeader
+        icon={Share2}
+        title="DropZone"
+        subtitle="Portapapeles compartido y transferencia local de archivos (hasta 25 MB)"
+        meta={`${items.length} ${items.length === 1 ? "elemento" : "elementos"}`}
+        actions={
+          <ActionButton
+            variant="ghost"
+            icon={RefreshCw}
+            loading={loading}
+            onClick={() => loadItems()}
           >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
+            Actualizar
+          </ActionButton>
+        }
+      />
 
-      {/* INPUTS ROW: PORTAPAPELES COMPARTIDO + SUBIDA DE ARCHIVOS */}
+      {feedback && (
+        <NoticeBanner tone={feedback.tone} onClose={() => setFeedback(null)}>
+          {feedback.text}
+        </NoticeBanner>
+      )}
+
+      {/* Formularios: Texto + Archivo */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* 1. PORTAPAPELES UNIVERSAL */}
-        <div className="p-5 rounded-3xl bg-white/[0.04] backdrop-blur-xl border border-white/10 flex flex-col justify-between space-y-4 glass-shine">
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs uppercase font-bold tracking-wider text-cyan-400 flex items-center gap-2">
-                <Copy className="w-4 h-4" />
-                <span>Portapapeles Universal (Texto / URLs / Comandos)</span>
-              </span>
-              <span className="text-[10px] font-mono text-white/40">Sincronización en vivo</span>
+        <form
+          onSubmit={handleSendText}
+          className="hl-surface rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4"
+        >
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="dropzone-text" className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                <Copy className="w-4 h-4 text-[var(--accent-primary)]" aria-hidden="true" />
+                <span>Portapapeles compartido</span>
+              </label>
+              <span className="text-xs text-[var(--text-muted)]">{getDeviceLabel()}</span>
             </div>
             <textarea
+              id="dropzone-text"
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
-              placeholder="Pegá un texto, link, número de teléfono o comando acá para que aparezca al instante en tu otro dispositivo..."
+              placeholder="Pegá texto, un enlace o un comando para abrirlo en otro dispositivo..."
               rows={4}
-              className="w-full p-3.5 rounded-2xl bg-black/40 border border-white/10 text-xs text-white placeholder-white/30 focus:outline-none focus:border-cyan-400/50 resize-none font-mono"
+              className="w-full p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-default)] text-base sm:text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none resize-none font-mono"
             />
           </div>
 
-          <div className="flex items-center justify-between pt-1">
-            <span className="text-[11px] font-mono text-white/40">
-              Emitiendo desde: <strong className="text-white/70">{getDeviceLabel()}</strong>
-            </span>
-            <button
-              onClick={handleSendText}
-              disabled={!textInput.trim() || sendingText}
-              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all ${
-                textInput.trim() && !sendingText
-                  ? "bg-cyan-500 hover:bg-cyan-400 text-black shadow-lg shadow-cyan-500/20 cursor-pointer"
-                  : "bg-white/5 text-white/30 border border-white/5 cursor-not-allowed"
-              }`}
+          <div className="flex justify-end">
+            <ActionButton
+              type="submit"
+              variant="primary"
+              icon={Send}
+              loading={sendingText}
+              disabled={!textInput.trim()}
             >
-              <Send className="w-3.5 h-3.5" />
-              <span>{sendingText ? "Enviando..." : "Compartir Texto"}</span>
-            </button>
+              {sendingText ? "Enviando..." : "Compartir texto"}
+            </ActionButton>
           </div>
-        </div>
+        </form>
 
-        {/* 2. DROPZONE DE ARCHIVOS */}
-        <div className="p-5 rounded-3xl bg-white/[0.04] backdrop-blur-xl border border-white/10 flex flex-col justify-between space-y-4 glass-shine">
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs uppercase font-bold tracking-wider text-emerald-400 flex items-center gap-2">
-                <UploadCloud className="w-4 h-4" />
-                <span>DropZone de Archivos & Fotos (AirDrop Privado)</span>
-              </span>
-              <span className="text-[10px] font-mono text-white/40">Sin límite de compresión</span>
+        <div className="hl-surface rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                <UploadCloud className="w-4 h-4 text-[var(--accent-primary)]" aria-hidden="true" />
+                <span>Subir archivo</span>
+              </div>
+              <StatusBadge tone="neutral">Máx. 25 MB</StatusBadge>
             </div>
 
             <input
               type="file"
               ref={fileInputRef}
-              onChange={handleFileUpload}
+              onChange={handleFileChange}
               className="hidden"
+              aria-label="Seleccionar archivo para subir"
             />
 
-            <div
+            <button
+              type="button"
+              disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
-              className="border-2 border-dashed border-white/15 hover:border-cyan-400/50 rounded-2xl p-6 sm:p-7 flex flex-col items-center justify-center gap-2.5 bg-black/20 hover:bg-white/[0.02] cursor-pointer transition-all group"
+              onDragOver={handleDragOver}
+              onDragLeave={handleDragLeave}
+              onDrop={handleDrop}
+              className={`w-full min-h-[144px] rounded-xl border-2 border-dashed p-5 flex flex-col items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60 ${
+                isDragOver
+                  ? "border-[var(--accent-primary)] bg-[var(--accent-soft-bg)]"
+                  : "border-[var(--border-default)] bg-[var(--bg-canvas)]/60 hover:border-[var(--accent-primary)]"
+              }`}
             >
-              <div className="w-12 h-12 rounded-2xl bg-cyan-500/10 group-hover:bg-cyan-500/20 flex items-center justify-center text-cyan-400 border border-cyan-500/20 transition-all">
-                <UploadCloud className="w-6 h-6" />
-              </div>
-              <div className="text-xs text-center font-medium text-white/80">
-                <span>Tocá acá para elegir o arrastrá fotos, PDFs o archivos</span>
-              </div>
-              <span className="text-[10px] font-mono text-white/40">
-                Directo al SSD del servidor Lenovo vía LAN / Tailscale
+              <UploadCloud className="w-7 h-7 text-[var(--accent-primary)]" aria-hidden="true" />
+              <span className="text-sm font-medium text-[var(--text-primary)]">
+                {isDragOver
+                  ? "Soltá el archivo para subirlo"
+                  : "Tocá para elegir o arrastrá un archivo"}
               </span>
-            </div>
+              <span className="text-xs text-[var(--text-muted)]">
+                Fotos, PDFs o documentos en tu red local
+              </span>
+            </button>
           </div>
 
           {uploading && (
-            <div className="space-y-1">
-              <div className="text-xs font-mono text-cyan-300 animate-pulse flex items-center justify-between">
-                <span>{uploadProgress || "Subiendo archivo..."}</span>
-                <span>En progreso...</span>
-              </div>
-              <div className="w-full bg-white/10 h-1.5 rounded-full overflow-hidden">
-                <div className="bg-gradient-to-r from-cyan-400 to-emerald-400 h-full rounded-full animate-pulse" style={{ width: "85%" }} />
-              </div>
+            <div className="flex items-center gap-2 text-xs text-[var(--accent-soft-text)]">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+              <span className="truncate">{uploadStatus || "Subiendo archivo..."}</span>
             </div>
           )}
         </div>
       </div>
 
-      {/* ITEMS LIST (SHARED FEED) */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between border-b border-white/10 pb-2">
-          <h2 className="text-xs uppercase tracking-wider text-white/60 font-semibold flex items-center gap-2">
-            <Clock className="w-4 h-4 text-cyan-400" />
-            <span>Elementos Compartidos Recientes ({items.length})</span>
-          </h2>
-          <span className="text-[11px] font-mono text-white/40">Almacenados en /home/santino/infra/data/dropzone/</span>
+      {/* Lista compartida */}
+      <section className="space-y-3">
+        <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+          <Clock className="w-4 h-4 text-[var(--accent-primary)]" aria-hidden="true" />
+          <h2>Elementos compartidos ({items.length})</h2>
         </div>
 
-        {items.length === 0 ? (
-          <div className="py-12 text-center text-xs font-mono text-white/40 flex flex-col items-center gap-2 bg-white/[0.02] rounded-3xl border border-white/5">
-            <Share2 className="w-8 h-8 text-white/20" />
-            <span>Todavía no compartiste ningún archivo ni texto.</span>
-            <span className="text-[11px] text-white/30">Arrastrá un archivo o pegá un texto arriba para comenzar.</span>
+        {error ? (
+          <ErrorState message={error} onRetry={() => loadItems()} />
+        ) : loading && items.length === 0 ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="hl-surface rounded-2xl h-36 animate-pulse" />
+            <div className="hl-surface rounded-2xl h-36 animate-pulse" />
           </div>
+        ) : items.length === 0 ? (
+          <EmptyState
+            icon={Share2}
+            title="Sin elementos compartidos"
+            description="Pegá un texto o subí un archivo arriba para tenerlo disponible al instante en otro dispositivo."
+          />
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {items.map((it) => (
-              <div
+              <article
                 key={it.id}
-                className="p-4 rounded-2xl bg-white/[0.04] border border-white/10 backdrop-blur-xl flex flex-col justify-between space-y-3 glass-shine hover:border-white/20 transition-all"
+                className="hl-surface-interactive rounded-2xl p-4 flex flex-col justify-between gap-3 min-w-0"
               >
-                {/* ITEM HEADER */}
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
-                      it.content_type === "file" 
-                        ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/25" 
-                        : "bg-cyan-500/15 text-cyan-400 border-cyan-500/25"
-                    }`}>
-                      {it.content_type === "file" ? <File className="w-4 h-4" /> : <FileText className="w-4 h-4" />}
+                <div className="flex items-start justify-between gap-2 min-w-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-[var(--accent-soft-bg)] border border-[var(--accent-soft-border)] text-[var(--accent-primary)] flex items-center justify-center shrink-0">
+                      {it.content_type === "file" ? (
+                        <File className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <FileText className="w-4 h-4" aria-hidden="true" />
+                      )}
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-bold text-white truncate tracking-wide">
-                        {it.title || (it.content_type === "file" ? it.file_name : "Texto Compartido")}
+                      <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                        {it.title || (it.content_type === "file" ? it.file_name : "Texto compartido")}
                       </div>
-                      <div className="text-[10px] font-mono text-white/40 flex items-center gap-2 mt-0.5">
+                      <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center gap-1.5 tabular-nums">
                         <span>{it.time_str}</span>
                         <span>·</span>
                         <span>{it.sender_device}</span>
                         {it.content_type === "file" && (
                           <>
                             <span>·</span>
-                            <span className="text-emerald-400">{formatSize(it.file_size)}</span>
+                            <span className="text-[var(--accent-soft-text)]">
+                              {formatSize(it.file_size)}
+                            </span>
                           </>
                         )}
                       </div>
@@ -321,61 +355,53 @@ export default function DropZone() {
                   </div>
 
                   <button
+                    type="button"
                     onClick={() => handleDelete(it.id)}
-                    className="p-1.5 rounded-lg text-white/30 hover:text-rose-400 hover:bg-rose-500/10 transition-all cursor-pointer"
-                    title="Eliminar elemento"
+                    aria-label={`Eliminar ${it.title || it.file_name || "elemento"}`}
+                    className="min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] -mr-1.5 -mt-1 flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] transition-colors cursor-pointer shrink-0"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Trash2 className="w-4 h-4" aria-hidden="true" />
                   </button>
                 </div>
 
-                {/* ITEM BODY */}
                 {it.content_type === "text" ? (
-                  <div className="p-3 rounded-xl bg-black/40 border border-white/5 text-xs text-white/80 font-mono break-words whitespace-pre-wrap max-h-36 overflow-y-auto selection:bg-cyan-500/30">
+                  <pre className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] font-mono break-words whitespace-pre-wrap max-h-36 overflow-y-auto">
                     {it.text_content}
-                  </div>
+                  </pre>
                 ) : (
-                  <div className="p-3 rounded-xl bg-black/30 border border-white/5 flex items-center justify-between text-xs text-white/70 font-mono">
+                  <div className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 text-xs font-mono text-[var(--text-secondary)]">
                     <span className="truncate">{it.file_name}</span>
-                    <span className="text-emerald-400 shrink-0 text-[11px]">{formatSize(it.file_size)}</span>
+                    <span className="text-[var(--accent-soft-text)] shrink-0 tabular-nums">
+                      {formatSize(it.file_size)}
+                    </span>
                   </div>
                 )}
 
-                {/* ITEM ACTIONS */}
-                <div className="pt-2 border-t border-white/5 flex items-center justify-end gap-2">
+                <div className="pt-2.5 border-t border-[var(--border-subtle)] flex justify-end">
                   {it.content_type === "text" ? (
-                    <button
+                    <ActionButton
+                      variant={copiedId === it.id ? "success" : "secondary"}
+                      icon={copiedId === it.id ? Check : Copy}
                       onClick={() => handleCopyText(it.id, it.text_content)}
-                      className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
                     >
-                      {copiedId === it.id ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          <span className="text-emerald-400">Copiado</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5 text-cyan-400" />
-                          <span>Copiar Texto</span>
-                        </>
-                      )}
-                    </button>
+                      {copiedId === it.id ? "Copiado" : "Copiar texto"}
+                    </ActionButton>
                   ) : (
                     <a
                       href={`/api/v1/dropzone/download?id=${it.id}`}
                       download={it.file_name}
-                      className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-md shadow-emerald-500/20"
+                      className="hl-btn-primary min-h-[44px] sm:min-h-[38px] px-4 py-2 rounded-xl text-sm sm:text-xs inline-flex items-center gap-2 transition-all"
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="w-4 h-4 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
                       <span>Descargar ({formatSize(it.file_size)})</span>
                     </a>
                   )}
                 </div>
-              </div>
+              </article>
             ))}
           </div>
         )}
-      </div>
+      </section>
     </div>
   );
 }

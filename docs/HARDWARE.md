@@ -1,6 +1,6 @@
 # Especificaciones Técnicas del Hardware & Consumo
 
-El Homelab está construido sobre una estación de trabajo de factor de forma ultracompacto (USFF - Ultra Small Form Factor), seleccionada específicamente por su equilibrio entre confiabilidad corporativa, silencio térmico y mínimo consumo eléctrico.
+El Homelab está construido sobre una laptop Lenovo reutilizada con recursos acotados, seleccionada por su bajo consumo eléctrico continuo y operación silenciosa 24/7 sin entorno gráfico.
 
 ---
 
@@ -8,24 +8,20 @@ El Homelab está construido sobre una estación de trabajo de factor de forma ul
 
 | Componente | Especificación Detallada |
 | :--- | :--- |
-| **Modelo** | Lenovo ThinkCentre M93p Tiny (USFF) |
-| **Procesador (CPU)** | Intel® Core™ i5-4570T @ 2.90 GHz (Turbo 3.60 GHz, 2 Cores / 4 Threads) |
-| **Memoria (RAM)** | 16 GB DDR3L Dual-Channel (1600 MHz) |
-| **Almacenamiento (SSD)** | 240 GB Kingston A400 SSD SATA III (6 Gbps) |
-| **Interfaz de Red (NIC)** | Intel® I217-LM Gigabit Ethernet (10/100/1000 Mbps Full-Duplex) |
-| **Alimentación** | Fuente externa Lenovo 65W High-Efficiency (89% Efficiency) |
-| **Sistema Operativo** | Ubuntu Server 24.04 LTS (Noble Numbat) sin entorno gráfico |
+| **Modelo** | Laptop Lenovo (servidor headless, tapa cerrada con suspensión deshabilitada) |
+| **Procesador (CPU)** | Intel Core i3 M 380 @ 2.53 GHz (2 Cores / 4 Threads, x86_64) |
+| **Memoria (RAM)** | 3.0 GB físicos (~2.8 GiB utilizables) + 5.0 GiB Swap (`/swapfile`) |
+| **Almacenamiento (SSD)** | 150 GB SSD (partición `/` en `/dev/sda3`) |
+| **Interfaz de Red (NIC)** | Wi-Fi 2.4 GHz (`wlp3s0`, driver `ath9k`) + malla WireGuard (`tailscale0`) |
+| **Sistema Operativo** | Ubuntu 22.04 LTS (kernel Linux 6.8 x86_64, headless) |
 
 ---
 
-## 2. Métricas de Eficiencia Energética
+## 2. Operación en Hardware Acotado (3 GB RAM)
 
-El servidor está optimizado con el gobernador de energía `powersave` del kernel Linux, aprovechando los estados de reposo C-States del procesador Intel:
+Para operar todos los servicios de forma estable dentro del límite de 3 GB de RAM y enlace Wi-Fi 2.4 GHz:
 
-| Estado de Operación | Carga de CPU | Potencia Consumida (W) | Consumo Mensual (kWh) |
-| :--- | :--- | :--- | :--- |
-| **Reposo (Idle)** | 3% - 8% | **14.8 W** | ~10.8 kWh |
-| **Carga Típica (24/7)** | 10% - 20% | **16.5 W** | ~12.2 kWh |
-| **Pico (Backups / Compilación)** | 85% - 95% | **28.0 W** | Temporal (< 5 min/día) |
-
-> **Impacto Económico**: Operar este servidor 24 horas al día los 365 días del año equivale a menos de **~12 kWh al mes** (aproximadamente el consumo de una lámpara LED moderna), reduciendo el costo eléctrico un **92%** respecto a un servidor en torre o PC de escritorio convencional.
+* **Backend `zero-pip`:** Micro-API en Python 3 estándar (~70 MB RSS con telemetría, Radar IT y Radar de Eventos activos), sin navegadores headless ni dependencias pesadas.
+* **Prevención de suspensión:** `sleep.target`, `suspend.target`, `hibernate.target` y `hybrid-sleep.target` enmascarados en systemd; `HandleLidSwitch=ignore` en `/etc/systemd/logind.conf`.
+* **Resiliencia de red Wi-Fi:** Watchdog periódico (`net-watchdog`) con recuperación de interfaz `wlp3s0`, reset PCI del adaptador `ath9k` y reconexión automática de Tailscale.
+* **Compresión Gzip y caché inmutable:** Nginx comprime el bundle React y sirve assets con hash en caché de 1 año para minimizar tráfico sobre Wi-Fi 2.4 GHz.

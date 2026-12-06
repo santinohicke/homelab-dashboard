@@ -21,39 +21,148 @@ import urllib.request
 import urllib.error
 import base64
 import gzip
+import hmac
 import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from bisect import bisect_left
 from html import unescape as html_unescape, escape as html_escape
 from html.parser import HTMLParser
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urljoin
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 # Radar de eventos (paquete event_radar/): import protegido; si falla, el resto de la API sigue.
 try:
-    from event_radar import engine as er_engine, routes as er_routes, schema as er_schema
+    from event_radar import engine as er_engine, routes as er_routes, schema as er_schema, timeutil as er_timeutil
+    AR_TZ = er_timeutil.AR
     EVENT_RADAR_ERROR = None
 except Exception as _er_exc:
-    er_engine = er_routes = er_schema = None
+    er_engine = er_routes = er_schema = er_timeutil = None
+    AR_TZ = timezone(timedelta(hours=-3))
     EVENT_RADAR_ERROR = "import: %s: %s" % (type(_er_exc).__name__, _er_exc)
     print("[radar-eventos] deshabilitado: " + EVENT_RADAR_ERROR, file=sys.stderr, flush=True)
 
 
 PORT = 8088
+ENV_FILE = "/home/santino/infra/.env"
 DATA_DIR = "/home/santino/infra/data"
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 DROPZONE_DIR = os.path.join(DATA_DIR, "dropzone")
 DB_PATH = os.path.join(DATA_DIR, "metrics.db")
+KNOWN_DEVICES_PATH = os.path.join(DATA_DIR, "known_devices.json")
 MAINTENANCE_FLAG = os.path.join(DATA_DIR, "maintenance.flag")
+DROPZONE_MAX_BYTES = 25 * 1024 * 1024
+CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_DEFAULT_ORIGIN_RE = re.compile(
+    r"^https?://(localhost|127\.0\.0\.1|([a-z0-9-]+\.)?santino\.lab|lenovo-server(\.[a-z0-9-]+\.ts\.net)?)(:\d{1,5})?$",
+    re.I
+)
 
 os.makedirs(BACKUP_DIR, exist_ok=True)
 os.makedirs(DROPZONE_DIR, exist_ok=True)
 
+
+def _load_env_var(name, default=""):
+    val = os.environ.get(name)
+    if val is not None and val.strip() != "":
+        return val.strip()
+    if os.path.exists(ENV_FILE):
+        try:
+            prefix = f"{name}="
+            with open(ENV_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if s.startswith(prefix):
+                        return s.split("=", 1)[1].strip().strip('"\'')
+        except Exception as exc:
+            print(f"[Env Load Error] {name}: {exc}", file=sys.stderr)
+    return default
+
+
+def load_ha_token():
+    return _load_env_var("HA_TOKEN", "")
+
+
+def load_api_token():
+    return _load_env_var("HOMELAB_API_TOKEN", "")
+
+
+def _is_allowed_origin(origin):
+    if not origin:
+        return False
+    origin = origin.strip()
+    configured = _load_env_var("DASHBOARD_ALLOWED_ORIGINS", "")
+    if configured:
+        for entry in configured.split(","):
+            pattern = entry.strip()
+            if not pattern:
+                continue
+            if pattern == origin:
+                return True
+            if pattern.startswith("https://*.") or pattern.startswith("http://*."):
+                scheme, rest = pattern.split("://*.", 1)
+                if origin.startswith(f"{scheme}://") and origin.endswith(f".{rest}"):
+                    return True
+        return False
+    return bool(_DEFAULT_ORIGIN_RE.match(origin))
+
+
+def load_known_devices():
+    if not os.path.exists(KNOWN_DEVICES_PATH):
+        return {}
+    try:
+        with open(KNOWN_DEVICES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {str(k).lower(): v for k, v in data.items() if isinstance(v, dict)}
+    except Exception as exc:
+        print(f"[Known Devices Error] {KNOWN_DEVICES_PATH}: {exc}", file=sys.stderr)
+    return {}
+
+
+def now_ar():
+    return datetime.now(AR_TZ)
+
+
+def fromtimestamp_ar(ts):
+    return datetime.fromtimestamp(ts, tz=AR_TZ)
+
+
+def db_connect(timeout=60):
+    return sqlite3.connect(DB_PATH, timeout=timeout)
+
+
+def _get_latest_backup_info():
+    """Devuelve (count, latest_mtime_ts, latest_filename) de snapshots reales en BACKUP_DIR."""
+    if not os.path.exists(BACKUP_DIR):
+        return 0, None, None
+    files = [f for f in os.listdir(BACKUP_DIR) if f.startswith("snapshot_") and f.endswith(".tar.gz")]
+    if not files:
+        return 0, None, None
+    latest_mtime = None
+    latest_name = None
+    for fn in files:
+        try:
+            mt = os.path.getmtime(os.path.join(BACKUP_DIR, fn))
+            if latest_mtime is None or mt > latest_mtime:
+                latest_mtime = mt
+                latest_name = fn
+        except Exception as exc:
+            print(f"[Backup Stat Error] {fn}: {exc}", file=sys.stderr)
+    return len(files), latest_mtime, latest_name
+
+
 # -------------------------------------------------------------
 # GRANDFATHER-FATHER-SON (GFS) BACKUP RETENTION ENGINE
 # -------------------------------------------------------------
-def apply_gfs_retention_policy():
+_gfs_lock = threading.Lock()
+_last_gfs_date = None
+_last_gfs_ts = None
+_action_last_runs = {}
+
+
+def apply_gfs_retention_policy(force=False):
     """
     Política de Retención GFS (Grandfather-Father-Son):
     - 7 respaldos diarios (1 por día de los últimos 7 días con snapshot).
@@ -61,83 +170,94 @@ def apply_gfs_retention_policy():
     - 1 respaldo mensual (el más antiguo o representativo de cada mes).
     Elimina físicamente snapshots redundantes para no saturar el SSD de 150 GB.
     """
-    try:
-        if not os.path.exists(BACKUP_DIR):
-            return {"kept": 0, "deleted": 0, "files_deleted": []}
+    global _last_gfs_date, _last_gfs_ts
+    today_str = now_ar().strftime("%Y-%m-%d")
+    with _gfs_lock:
+        if not force and _last_gfs_date == today_str:
+            return {"kept": 0, "deleted": 0, "files_deleted": [], "skipped": True}
+        try:
+            if not os.path.exists(BACKUP_DIR):
+                _last_gfs_date = today_str
+                _last_gfs_ts = int(time.time())
+                return {"kept": 0, "deleted": 0, "files_deleted": []}
 
-        all_files = [f for f in os.listdir(BACKUP_DIR) if f.startswith("snapshot_") and f.endswith(".tar.gz")]
-        if not all_files:
-            return {"kept": 0, "deleted": 0, "files_deleted": []}
+            all_files = [f for f in os.listdir(BACKUP_DIR) if f.startswith("snapshot_") and f.endswith(".tar.gz")]
+            if not all_files:
+                _last_gfs_date = today_str
+                _last_gfs_ts = int(time.time())
+                return {"kept": 0, "deleted": 0, "files_deleted": []}
 
-        # Parsear fecha de cada archivo: snapshot_YYYY-MM-DD_HHMMSS.tar.gz
-        file_dates = []
-        for fn in all_files:
-            m = re.search(r"snapshot_(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})\.tar\.gz", fn)
-            if m:
-                dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                              int(m.group(4)), int(m.group(5)), int(m.group(6)))
-                file_dates.append((dt, fn))
-            else:
-                try:
-                    f_mtime = datetime.fromtimestamp(os.path.getmtime(os.path.join(BACKUP_DIR, fn)))
-                    file_dates.append((f_mtime, fn))
-                except Exception:
-                    pass
+            # Parsear fecha de cada archivo: snapshot_YYYY-MM-DD_HHMMSS.tar.gz
+            file_dates = []
+            for fn in all_files:
+                m = re.search(r"snapshot_(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})\.tar\.gz", fn)
+                if m:
+                    dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                                  int(m.group(4)), int(m.group(5)), int(m.group(6)), tzinfo=AR_TZ)
+                    file_dates.append((dt, fn))
+                else:
+                    try:
+                        f_mtime = fromtimestamp_ar(os.path.getmtime(os.path.join(BACKUP_DIR, fn)))
+                        file_dates.append((f_mtime, fn))
+                    except Exception as exc:
+                        print(f"[GFS Mtime Error] {fn}: {exc}", file=sys.stderr)
 
-        # Ordenar más recientes primero
-        file_dates.sort(key=lambda x: x[0], reverse=True)
+            # Ordenar más recientes primero
+            file_dates.sort(key=lambda x: x[0], reverse=True)
 
-        keep = set()
-        daily_seen = set()
-        weekly_seen = set()
-        monthly_seen = set()
+            keep = set()
+            daily_seen = set()
+            weekly_seen = set()
+            monthly_seen = set()
 
-        for dt, fn in file_dates:
-            day_str = dt.strftime("%Y-%m-%d")
-            # Semana del año: YYYY-WW
-            week_str = f"{dt.year}-W{dt.isocalendar()[1]:02d}"
-            month_str = dt.strftime("%Y-%m")
+            for dt, fn in file_dates:
+                day_str = dt.strftime("%Y-%m-%d")
+                # Semana del año: YYYY-WW
+                week_str = f"{dt.year}-W{dt.isocalendar()[1]:02d}"
+                month_str = dt.strftime("%Y-%m")
 
-            # 1. 7 diarios (hijo - son)
-            if len(daily_seen) < 7 and day_str not in daily_seen:
-                daily_seen.add(day_str)
+                # 1. 7 diarios (hijo - son)
+                if len(daily_seen) < 7 and day_str not in daily_seen:
+                    daily_seen.add(day_str)
+                    keep.add(fn)
+                    continue
+
+                # 2. 4 semanales (padre - father)
+                if len(weekly_seen) < 4 and week_str not in weekly_seen:
+                    weekly_seen.add(week_str)
+                    keep.add(fn)
+                    continue
+
+                # 3. 1 mensual (abuelo - grandfather)
+                if len(monthly_seen) < 1 and month_str not in monthly_seen:
+                    monthly_seen.add(month_str)
+                    keep.add(fn)
+                    continue
+
+            # Siempre conservar al menos los 3 archivos más recientes por seguridad
+            for dt, fn in file_dates[:3]:
                 keep.add(fn)
-                continue
 
-            # 2. 4 semanales (padre - father)
-            if len(weekly_seen) < 4 and week_str not in weekly_seen:
-                weekly_seen.add(week_str)
-                keep.add(fn)
-                continue
+            deleted = []
+            for dt, fn in file_dates:
+                if fn not in keep:
+                    full_p = os.path.join(BACKUP_DIR, fn)
+                    sha_p = full_p + ".sha256"
+                    try:
+                        if os.path.exists(full_p):
+                            os.remove(full_p)
+                        if os.path.exists(sha_p):
+                            os.remove(sha_p)
+                        deleted.append(fn)
+                    except Exception as ex:
+                        print(f"[GFS Purge Error] {fn}: {ex}", file=sys.stderr)
 
-            # 3. 1 mensual (abuelo - grandfather)
-            if len(monthly_seen) < 1 and month_str not in monthly_seen:
-                monthly_seen.add(month_str)
-                keep.add(fn)
-                continue
-
-        # Siempre conservar al menos los 3 archivos más recientes por seguridad
-        for dt, fn in file_dates[:3]:
-            keep.add(fn)
-
-        deleted = []
-        for dt, fn in file_dates:
-            if fn not in keep:
-                full_p = os.path.join(BACKUP_DIR, fn)
-                sha_p = full_p + ".sha256"
-                try:
-                    if os.path.exists(full_p):
-                        os.remove(full_p)
-                    if os.path.exists(sha_p):
-                        os.remove(sha_p)
-                    deleted.append(fn)
-                except Exception as ex:
-                    print(f"[GFS Purge Error] {fn}: {ex}", file=sys.stderr)
-
-        return {"kept": len(keep), "deleted": len(deleted), "files_deleted": deleted}
-    except Exception as e:
-        print(f"[GFS Error] {e}", file=sys.stderr)
-        return {"kept": 0, "deleted": 0, "error": str(e)}
+            _last_gfs_date = today_str
+            _last_gfs_ts = int(time.time())
+            return {"kept": len(keep), "deleted": len(deleted), "files_deleted": deleted}
+        except Exception as e:
+            print(f"[GFS Error] {e}", file=sys.stderr)
+            return {"kept": 0, "deleted": 0, "error": str(e)}
 
 # Global background scanner state
 _agent_is_scanning = False
@@ -164,7 +284,26 @@ def sanitize_utf8_accents(text):
 # 1. DATABASE & TELEMETRY COLLECTION
 # -------------------------------------------------------------
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = db_connect()
+    try:
+        _init_db_conn(conn)
+    finally:
+        conn.close()
+    global EVENT_RADAR_ERROR
+    if EVENT_RADAR_ERROR is None:
+        try:  # tablas event_* (aditivas) y contexto del radar; no arranca hilos ni hace red
+            er_schema.ensure_schema(DB_PATH)
+            er_engine.configure(DB_PATH, dispatch_ha_alert)
+        except Exception as exc:
+            EVENT_RADAR_ERROR = "esquema: %s: %s" % (type(exc).__name__, exc)
+            print("[radar-eventos] deshabilitado: " + EVENT_RADAR_ERROR, file=sys.stderr, flush=True)
+
+
+def _init_db_conn(conn):
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except Exception as exc:
+        print(f"[DB WAL Error] {exc}", file=sys.stderr)
     cur = conn.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS metrics (
@@ -184,41 +323,17 @@ def init_db():
     # Dynamic migrations for new real metrics columns
     cur.execute("PRAGMA table_info(metrics)")
     cols = [col[1] for col in cur.fetchall()]
-    if "net_rx_kbps" not in cols:
-        try:
-            cur.execute("ALTER TABLE metrics ADD COLUMN net_rx_kbps REAL DEFAULT 0.0")
-        except Exception:
-            pass
-    if "net_tx_kbps" not in cols:
-        try:
-            cur.execute("ALTER TABLE metrics ADD COLUMN net_tx_kbps REAL DEFAULT 0.0")
-        except Exception:
-            pass
-    if "ping_ms" not in cols:
-        try:
-            cur.execute("ALTER TABLE metrics ADD COLUMN ping_ms REAL DEFAULT 15.0")
-        except Exception:
-            pass
+    for col_name, col_ddl in [
+        ("net_rx_kbps", "REAL DEFAULT 0.0"),
+        ("net_tx_kbps", "REAL DEFAULT 0.0"),
+        ("ping_ms", "REAL DEFAULT NULL"),
+    ]:
+        if col_name not in cols:
+            try:
+                cur.execute(f"ALTER TABLE metrics ADD COLUMN {col_name} {col_ddl}")
+            except Exception as exc:
+                print(f"[DB Migration Error] metrics.{col_name}: {exc}", file=sys.stderr)
     conn.commit()
-
-    # Seed initial samples if empty
-    cur.execute("SELECT COUNT(*) FROM metrics")
-    count = cur.fetchone()[0]
-    if count < 10:
-        now = int(time.time())
-        for i in range(60, 0, -1):
-            ts = now - (i * 60)
-            cpu = round(12.0 + (ts % 7) * 1.5, 1)
-            ram = 1750.0 + (ts % 50)
-            temp = round(42.0 + (ts % 5) * 0.8, 1)
-            rx = round(20.0 + (ts % 80) * 1.8, 1)
-            tx = round(5.0 + (ts % 20) * 0.9, 1)
-            ping = round(14.0 + (ts % 6) * 1.1, 1)
-            cur.execute("""
-                INSERT INTO metrics (timestamp, cpu_percent, ram_used_mb, ram_total_mb, temp_c, disk_used_gb, disk_total_gb, net_rx_kbps, net_tx_kbps, ping_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (ts, cpu, ram, 2903.0, temp, 38.5, 240.0, rx, tx, ping))
-        conn.commit()
 
     # Agent tables: autonomous web research targets & findings
     cur.execute("""
@@ -472,6 +587,13 @@ def init_db():
             "Computrabajo Part-Time",
             "Empleos part-time de programación compatibles con la cursada universitaria.",
             6
+        ),
+        (
+            "AD-CAP - Búsquedas",
+            "https://www.ad-cap.com.ar/carreras/busquedas",
+            "AD-CAP",
+            "Búsquedas del portal de carreras de AD-CAP (sociedad de bolsa): pasantías de tecnología, IA y automatización.",
+            6
         )
     ]
     # Migrate old LinkedIn targets: guest search ignores f_JT=I/P, so those URLs returned
@@ -501,45 +623,46 @@ def init_db():
             """, (name, url, cat, crit, int_h))
     conn.commit()
 
-    conn.close()
-    global EVENT_RADAR_ERROR
-    if EVENT_RADAR_ERROR is None:
-        try:  # tablas event_* (aditivas) y contexto del radar; no arranca hilos ni hace red
-            er_schema.ensure_schema(DB_PATH)
-            er_engine.configure(DB_PATH, dispatch_ha_alert)
-        except Exception as exc:
-            EVENT_RADAR_ERROR = "esquema: %s: %s" % (type(exc).__name__, exc)
-            print("[radar-eventos] deshabilitado: " + EVENT_RADAR_ERROR, file=sys.stderr, flush=True)
-
 # CPU deltas
+_cpu_lock = threading.Lock()
 last_cpu_time = 0
 last_cpu_idle = 0
+_last_cpu_percent = None
+
+
+def _read_proc_stat_totals():
+    with open("/proc/stat", "r") as f:
+        line = f.readline()
+    parts = [float(x) for x in line.strip().split()[1:]]
+    idle = parts[3] + (parts[4] if len(parts) > 4 else 0.0)
+    return sum(parts), idle
+
 
 def read_cpu_percent():
-    global last_cpu_time, last_cpu_idle
-    try:
-        with open("/proc/stat", "r") as f:
-            line = f.readline()
-        parts = [float(x) for x in line.strip().split()[1:]]
-        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
-        total = sum(parts)
-        
-        if last_cpu_time == 0:
+    global last_cpu_time, last_cpu_idle, _last_cpu_percent
+    with _cpu_lock:
+        try:
+            total, idle = _read_proc_stat_totals()
+            if last_cpu_time == 0:
+                last_cpu_time = total
+                last_cpu_idle = idle
+                time.sleep(0.05)
+                total, idle = _read_proc_stat_totals()
+
+            diff_total = total - last_cpu_time
+            diff_idle = idle - last_cpu_idle
             last_cpu_time = total
             last_cpu_idle = idle
-            return 14.5
-        
-        diff_total = total - last_cpu_time
-        diff_idle = idle - last_cpu_idle
-        last_cpu_time = total
-        last_cpu_idle = idle
-        
-        if diff_total <= 0:
-            return 14.0
-        usage = max(0.0, min(100.0, 100.0 * (1.0 - (diff_idle / diff_total))))
-        return round(usage, 1)
-    except Exception:
-        return 14.0
+
+            if diff_total <= 0:
+                return _last_cpu_percent
+            usage = round(max(0.0, min(100.0, 100.0 * (1.0 - (diff_idle / diff_total)))), 1)
+            _last_cpu_percent = usage
+            return usage
+        except Exception as exc:
+            print(f"[Metrics CPU Error] {exc}", file=sys.stderr)
+            return None
+
 
 def read_memory():
     try:
@@ -551,9 +674,14 @@ def read_memory():
                     key = parts[0].strip()
                     val = int(parts[1].strip().split()[0])
                     mem[key] = val
-        total_mb = round(mem.get("MemTotal", 2903356) / 1024, 1)
-        avail_mb = round(mem.get("MemAvailable", 1000000) / 1024, 1)
-        used_mb = round(total_mb - avail_mb, 1)
+        if "MemTotal" not in mem or mem["MemTotal"] <= 0:
+            return None
+        total_mb = round(mem["MemTotal"] / 1024, 1)
+        avail_kb = mem.get("MemAvailable", mem.get("MemFree"))
+        if avail_kb is None:
+            return None
+        avail_mb = round(avail_kb / 1024, 1)
+        used_mb = round(max(0.0, total_mb - avail_mb), 1)
         percent = round((used_mb / total_mb) * 100, 1)
         return {
             "total_mb": total_mb,
@@ -561,8 +689,10 @@ def read_memory():
             "avail_mb": avail_mb,
             "percent": percent
         }
-    except Exception:
-        return {"total_mb": 2903.0, "used_mb": 1750.0, "avail_mb": 1153.0, "percent": 60.2}
+    except Exception as exc:
+        print(f"[Metrics Memory Error] {exc}", file=sys.stderr)
+        return None
+
 
 def read_temperature():
     try:
@@ -571,16 +701,20 @@ def read_temperature():
             if os.path.exists(p):
                 with open(p, "r") as f:
                     return round(float(f.read().strip()) / 1000.0, 1)
-        return 54.0
-    except Exception:
-        return 54.0
+        return None
+    except Exception as exc:
+        print(f"[Metrics Temp Error] {exc}", file=sys.stderr)
+        return None
+
 
 def read_disk():
     try:
         st = os.statvfs("/")
         total_gb = round((st.f_blocks * st.f_frsize) / (1024**3), 1)
+        if total_gb <= 0:
+            return None
         free_gb = round((st.f_bavail * st.f_frsize) / (1024**3), 1)
-        used_gb = round(total_gb - free_gb, 1)
+        used_gb = round(max(0.0, total_gb - free_gb), 1)
         percent = round((used_gb / total_gb) * 100, 1)
         return {
             "total_gb": total_gb,
@@ -588,8 +722,10 @@ def read_disk():
             "free_gb": free_gb,
             "percent": percent
         }
-    except Exception:
-        return {"total_gb": 145.2, "used_gb": 37.4, "free_gb": 107.8, "percent": 25.8}
+    except Exception as exc:
+        print(f"[Metrics Disk Error] {exc}", file=sys.stderr)
+        return None
+
 
 def read_uptime():
     try:
@@ -602,55 +738,69 @@ def read_uptime():
             "seconds": secs,
             "formatted": f"{days}d {hours}h {mins}m"
         }
-    except Exception:
-        return {"seconds": 86400, "formatted": "1d 0h 0m"}
+    except Exception as exc:
+        print(f"[Metrics Uptime Error] {exc}", file=sys.stderr)
+        return None
+
 
 # Network rate calculation
+_net_lock = threading.Lock()
 last_net_time = 0
 last_rx_bytes = 0
 last_tx_bytes = 0
 
+
 def read_network_rates():
     global last_net_time, last_rx_bytes, last_tx_bytes
-    try:
-        rx = 0
-        tx = 0
-        with open("/proc/net/dev", "r") as f:
-            for line in f:
-                if ":" not in line:
-                    continue
-                iface, data = line.split(":", 1)
-                iface = iface.strip()
-                if iface == "lo" or iface.startswith("veth") or iface.startswith("br-"):
-                    continue
-                parts = data.strip().split()
-                rx += int(parts[0])
-                tx += int(parts[8])
-        now = time.time()
-        if last_net_time == 0:
+    with _net_lock:
+        try:
+            rx = 0
+            tx = 0
+            with open("/proc/net/dev", "r") as f:
+                for line in f:
+                    if ":" not in line:
+                        continue
+                    iface, data = line.split(":", 1)
+                    iface = iface.strip()
+                    if iface == "lo" or iface.startswith("veth") or iface.startswith("br-"):
+                        continue
+                    parts = data.strip().split()
+                    rx += int(parts[0])
+                    tx += int(parts[8])
+            now = time.time()
+            if last_net_time == 0:
+                last_net_time = now
+                last_rx_bytes = rx
+                last_tx_bytes = tx
+                return {
+                    "rx_kbps": None,
+                    "tx_kbps": None,
+                    "rx_total_mb": round(rx / (1024 * 1024), 1),
+                    "tx_total_mb": round(tx / (1024 * 1024), 1)
+                }
+            dt = now - last_net_time
+            if dt <= 0:
+                return {
+                    "rx_kbps": None,
+                    "tx_kbps": None,
+                    "rx_total_mb": round(rx / (1024 * 1024), 1),
+                    "tx_total_mb": round(tx / (1024 * 1024), 1)
+                }
+            rx_kbps = max(0.0, round(((rx - last_rx_bytes) / dt) / 1024.0, 1))
+            tx_kbps = max(0.0, round(((tx - last_tx_bytes) / dt) / 1024.0, 1))
             last_net_time = now
             last_rx_bytes = rx
             last_tx_bytes = tx
             return {
-                "rx_kbps": 32.4,
-                "tx_kbps": 11.2,
+                "rx_kbps": rx_kbps,
+                "tx_kbps": tx_kbps,
                 "rx_total_mb": round(rx / (1024 * 1024), 1),
                 "tx_total_mb": round(tx / (1024 * 1024), 1)
             }
-        dt = max(1.0, now - last_net_time)
-        rx_kbps = max(0.0, round(((rx - last_rx_bytes) / dt) / 1024.0, 1))
-        tx_kbps = max(0.0, round(((tx - last_tx_bytes) / dt) / 1024.0, 1))
-        last_net_time = now
-        last_rx_bytes = rx
-        last_tx_bytes = tx
-        return {
-            "rx_kbps": rx_kbps,
-            "tx_kbps": tx_kbps,
-            "rx_total_mb": round(rx / (1024 * 1024), 1),
-            "tx_total_mb": round(tx / (1024 * 1024), 1)
-        }
-    except Exception:
-        return {"rx_kbps": 24.0, "tx_kbps": 8.0, "rx_total_mb": 3200.0, "tx_total_mb": 600.0}
+        except Exception as exc:
+            print(f"[Metrics Net Error] {exc}", file=sys.stderr)
+            return None
+
 
 def read_ping_ms(host="1.1.1.1"):
     try:
@@ -660,17 +810,20 @@ def read_ping_ms(host="1.1.1.1"):
                 if "time=" in line:
                     part = line.split("time=")[1].split()[0]
                     return round(float(part), 1)
-        return 33.5
-    except Exception:
-        return 33.5
+        return None
+    except Exception as exc:
+        print(f"[Metrics Ping Error] {host}: {exc}", file=sys.stderr)
+        return None
+
 
 def measure_dns_latency(domain="cloudflare.com"):
     try:
         t0 = time.time()
         socket.gethostbyname(domain)
         return round((time.time() - t0) * 1000.0, 1)
-    except Exception:
-        return 28.0
+    except Exception as exc:
+        print(f"[Metrics DNS Error] {domain}: {exc}", file=sys.stderr)
+        return None
 
 # -------------------------------------------------------------
 # ZERO-PIP REAL NETWORK SPEED & LATENCY TRACKER
@@ -678,6 +831,7 @@ def measure_dns_latency(domain="cloudflare.com"):
 _speedtest_lock = threading.Lock()
 _speedtest_running = False
 _last_speedtest_result = None
+
 
 def run_zero_pip_speedtest(source="manual"):
     global _speedtest_running, _last_speedtest_result
@@ -695,7 +849,8 @@ def run_zero_pip_speedtest(source="manual"):
         dns_lat = measure_dns_latency("cloudflare.com")
 
         # 2. Medición real de descarga usando bloque estándar HTTP (3 MB)
-        dl_mbps = 0.0
+        dl_mbps = None
+        dl_error = None
         try:
             t0 = time.time()
             req = urllib.request.Request(
@@ -706,14 +861,15 @@ def run_zero_pip_speedtest(source="manual"):
                 data_len = len(resp.read())
             dur = max(0.1, time.time() - t0)
             dl_mbps = round((data_len * 8) / (dur * 1000000.0), 2)
-        except Exception:
-            dl_mbps = 48.5
+        except Exception as exc:
+            dl_error = f"{type(exc).__name__}: {exc}"
+            print(f"[Speedtest Download Error] {dl_error}", file=sys.stderr)
 
-        # 3. Subida calculada a partir de throughput de paquetes / ping socket
-        ul_mbps = round(dl_mbps * 0.28, 2)
+        # Subida no medida en modo zero-pip (nunca inventar dl * 0.28)
+        ul_mbps = None
 
         res = {
-            "status": "ok",
+            "status": "ok" if dl_mbps is not None else "error",
             "timestamp": now,
             "ping_gw_ms": p_gw,
             "ping_cf_ms": p_cf,
@@ -723,43 +879,52 @@ def run_zero_pip_speedtest(source="manual"):
             "upload_mbps": ul_mbps,
             "source": source
         }
+        if dl_error:
+            res["error"] = dl_error
 
         # Guardar en SQLite histórico
+        conn = None
         try:
-            conn = sqlite3.connect(DB_PATH)
+            conn = db_connect()
             cur = conn.cursor()
             cur.execute("""
                 INSERT INTO network_speed_tests (timestamp, ping_gw_ms, ping_cf_ms, ping_google_ms, dns_ms, download_mbps, upload_mbps, source)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (now, p_gw, p_cf, p_goog, dns_lat, dl_mbps, ul_mbps, source))
             conn.commit()
-            conn.close()
         except Exception as e:
             print(f"[Speedtest DB Error] {e}", file=sys.stderr)
+        finally:
+            if conn is not None:
+                conn.close()
 
         _last_speedtest_result = res
         return res
     finally:
-        _speedtest_running = False
+        with _speedtest_lock:
+            _speedtest_running = False
 
 # -------------------------------------------------------------
 # HOME ASSISTANT & REAL-TIME ALERTS DISPATCHER
 # -------------------------------------------------------------
-HA_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.PUBLIC_REDACTED_TOKEN"
+_alerts_lock = threading.Lock()
 _last_alert_times = {}
+
 
 def dispatch_ha_alert(title, message, alert_type="system", severity="warning", metric_val=0.0):
     now = int(time.time())
-    last_sent = _last_alert_times.get(alert_type, 0)
-    # Cooldown anti-spam de 10 minutos por tipo de alerta
-    if (now - last_sent) < 600:
-        return False
+    with _alerts_lock:
+        last_sent = _last_alert_times.get(alert_type, 0)
+        # Cooldown anti-spam de 10 minutos por tipo de alerta
+        if (now - last_sent) < 600:
+            return False
 
-    _last_alert_times[alert_type] = now
     notified = False
-
-    # 1. Enviar notificación a Home Assistant (persistent notification + iPhone si está disponible)
-    try:
+    ha_token = load_ha_token()
+    if not ha_token:
+        print("[Alert Dispatch Warning] HA_TOKEN no configurado en entorno/.env; alerta no enviada a HA.", file=sys.stderr)
+    else:
+        # 1. Enviar notificación a Home Assistant (persistent notification + iPhone si está disponible)
         endpoints = [
             ("http://127.0.0.1:8123/api/services/persistent_notification/create", {"title": title, "message": message}),
             ("http://127.0.0.1:8123/api/services/notify/mobile_app_santinos_iphone", {"title": title, "message": message})
@@ -771,37 +936,48 @@ def dispatch_ha_alert(title, message, alert_type="system", severity="warning", m
                     ep_url,
                     data=data,
                     headers={
-                        "Authorization": f"Bearer {HA_TOKEN}",
+                        "Authorization": f"Bearer {ha_token}",
                         "Content-Type": "application/json"
                     }
                 )
                 with urllib.request.urlopen(req, timeout=3) as resp:
-                    if resp.status == 200:
+                    if 200 <= resp.status < 300:
                         notified = True
-            except Exception:
-                pass
-    except Exception as e:
-        print(f"[Alert Dispatch Error] {e}", file=sys.stderr)
+                    else:
+                        print(f"[Alert Dispatch Error] {ep_url}: HTTP {resp.status}", file=sys.stderr)
+            except Exception as exc:
+                print(f"[Alert Dispatch Error] {ep_url}: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+    if notified:
+        with _alerts_lock:
+            _last_alert_times[alert_type] = now
 
     # 2. Registrar en SQLite tabla system_alerts
+    conn = None
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = db_connect()
         cur = conn.cursor()
         cur.execute("""
             INSERT INTO system_alerts (timestamp, alert_type, severity, message, metric_val, notified_ha)
             VALUES (?, ?, ?, ?, ?, ?)
         """, (now, alert_type, severity, message, metric_val, 1 if notified else 0))
         conn.commit()
-        conn.close()
     except Exception as e:
         print(f"[Alert DB Error] {e}", file=sys.stderr)
+    finally:
+        if conn is not None:
+            conn.close()
 
-    return True
+    return bool(notified)
 
 # -------------------------------------------------------------
 # EXECUTIVE MORNING BRIEFING (08:00 AM) VIA PUSH & AI
 # -------------------------------------------------------------
+_briefing_lock = threading.Lock()
 _last_briefing_date = None
+_last_briefing_ts = None
+_briefing_running = False
+
 
 def generate_and_dispatch_morning_briefing(force=False):
     """
@@ -810,57 +986,78 @@ def generate_and_dispatch_morning_briefing(force=False):
     2. Estado de backups y retención GFS de la madrugada.
     3. Nuevas pasantías detectadas por el radar IT.
     """
-    global _last_briefing_date
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    if not force and _last_briefing_date == today_str:
-        return False
+    global _last_briefing_date, _last_briefing_ts, _briefing_running
+    today_str = now_ar().strftime("%Y-%m-%d")
+    with _briefing_lock:
+        if _briefing_running:
+            return False
+        if not force and _last_briefing_date == today_str:
+            return False
+        _briefing_running = True
 
-    now = int(time.time())
-    temp = read_temperature()
-    mem = read_memory()
-    uptime = read_uptime()
+    try:
+        now = int(time.time())
+        temp = read_temperature()
+        mem = read_memory()
+        uptime = read_uptime()
 
-    # Backups en las últimas 24 horas
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    last24 = now - 86400
-    cur.execute("SELECT COUNT(*) FROM agent_findings WHERE timestamp >= ? AND is_read = 0", (last24,))
-    new_jobs_today = cur.fetchone()[0]
-    cur.execute("SELECT title, company, match_score FROM agent_findings WHERE is_applied = 0 ORDER BY match_score DESC, id DESC LIMIT 1")
-    top_job = cur.fetchone()
-    conn.close()
+        conn = db_connect()
+        try:
+            cur = conn.cursor()
+            last24 = now - 86400
+            cur.execute("SELECT COUNT(*) FROM agent_findings WHERE timestamp >= ? AND is_read = 0", (last24,))
+            new_jobs_today = cur.fetchone()[0]
+            cur.execute("SELECT title, company, match_score FROM agent_findings WHERE is_applied = 0 ORDER BY match_score DESC, id DESC LIMIT 1")
+            top_job = cur.fetchone()
+        finally:
+            conn.close()
 
-    # Estado de backups
-    backup_files = [f for f in os.listdir(BACKUP_DIR) if f.startswith("snapshot_") and f.endswith(".tar.gz")] if os.path.exists(BACKUP_DIR) else []
-    backup_count = len(backup_files)
-    backup_status = "Backup nocturno exitoso (GFS OK)" if backup_count > 0 else "Sin backups recientes"
+        # Estado real de backups (verifica mtime < 24h en BACKUP_DIR)
+        backup_count, latest_mtime, latest_name = _get_latest_backup_info()
+        if latest_mtime is not None and (now - latest_mtime) <= 86400:
+            latest_str = fromtimestamp_ar(latest_mtime).strftime("%d/%m %H:%M")
+            backup_status = f"Backup reciente OK ({latest_str} AR)"
+        elif latest_mtime is not None:
+            age_days = round((now - latest_mtime) / 86400.0, 1)
+            latest_str = fromtimestamp_ar(latest_mtime).strftime("%d/%m %H:%M")
+            backup_status = f"ALERTA: sin backup en las últimas 24h (último: {latest_str}, hace {age_days} días)"
+        else:
+            backup_status = "ALERTA: sin backups en disco"
 
-    top_job_str = f"Top vacante: {top_job[0]} en {top_job[1]} ({top_job[2]}% match)" if top_job else "Radar al día sin nuevas ofertas"
+        temp_str = f"{temp}°C" if temp is not None else "N/D"
+        ram_str = f"{mem['percent']}%" if mem and mem.get("percent") is not None else "N/D"
+        uptime_str = uptime["formatted"] if uptime and uptime.get("formatted") else "N/D"
+        top_job_str = f"Top vacante: {top_job[0]} en {top_job[1]} ({top_job[2]}% match)" if top_job else "Radar al día sin nuevas ofertas"
 
-    prompt = f"""Genera un Resumen Matutino Ejecutivo ultra-conciso de exactamente 3 líneas para Santino Hickethier (Homelab Pro):
-Línea 1: Hardware: Temp {temp}°C, RAM {mem['percent']}% usada, Uptime {uptime['formatted']}. Todo nominal.
+        prompt = f"""Genera un Resumen Matutino Ejecutivo ultra-conciso de exactamente 3 líneas para Santino Hickethier (Homelab Pro):
+Línea 1: Hardware: Temp {temp_str}, RAM {ram_str} usada, Uptime {uptime_str}.
 Línea 2: Respaldos: {backup_status}. Total snapshots preservados: {backup_count}.
 Línea 3: Radar IT: {new_jobs_today} ofertas nuevas detectadas. {top_job_str}.
 
 Mantén tono profesional, sin preámbulos, exactamente 3 líneas de texto plano."""
 
-    ai_res = execute_hybrid_ai(prompt, purpose="Resumen Matutino 08:00", temperature=0.2, max_tokens=180, timeout=25)
-    if ai_res.get("status") == "ok":
-        briefing_text = ai_res.get("text", "").strip()
-    else:
-        briefing_text = f"Hardware: Temp {temp}°C, RAM {mem['percent']}%, Uptime {uptime['formatted']}.\nRespaldos: {backup_status} ({backup_count} snapshots).\nRadar IT: {new_jobs_today} nuevas vacantes. {top_job_str}."
+        ai_res = execute_hybrid_ai(prompt, purpose="Resumen Matutino 08:00", temperature=0.2, max_tokens=180, timeout=25, mime="text/plain")
+        if ai_res.get("status") == "ok":
+            briefing_text = ai_res.get("text", "").strip()
+        else:
+            briefing_text = f"Hardware: Temp {temp_str}, RAM {ram_str}, Uptime {uptime_str}.\nRespaldos: {backup_status} ({backup_count} snapshots).\nRadar IT: {new_jobs_today} nuevas vacantes. {top_job_str}."
 
-    # Despachar como notificación proactiva a Home Assistant / iPhone
-    dispatch_ha_alert(
-        title="Resumen Matutino Homelab",
-        message=briefing_text,
-        alert_type="morning_briefing",
-        severity="info"
-    )
+        # Despachar como notificación proactiva a Home Assistant / iPhone
+        sent = dispatch_ha_alert(
+            title="Resumen Matutino Homelab",
+            message=briefing_text,
+            alert_type="morning_briefing",
+            severity="info"
+        )
 
-    _last_briefing_date = today_str
-    print(f"[Morning Briefing] Enviado exitosamente a las {datetime.now().strftime('%H:%M:%S')}", file=sys.stderr)
-    return {"status": "ok", "date": today_str, "briefing": briefing_text}
+        with _briefing_lock:
+            _last_briefing_date = today_str
+            _last_briefing_ts = int(time.time())
+        print(f"[Morning Briefing] Procesado a las {now_ar().strftime('%H:%M:%S')} (notified_ha={sent})", file=sys.stderr)
+        return {"status": "ok", "date": today_str, "briefing": briefing_text, "notified_ha": sent}
+    finally:
+        with _briefing_lock:
+            _briefing_running = False
 
 # -------------------------------------------------------------
 # DOCKER RECOVERY WATCHDOG DAEMON
@@ -877,6 +1074,7 @@ CRITICAL_CONTAINERS = [
 
 _watchdog_last_action = {}
 
+
 def run_docker_watchdog_iteration():
     """Vigila el estado de salud de los contenedores Docker y reinicia automaticamente los caidos."""
     now = int(time.time())
@@ -888,6 +1086,7 @@ def run_docker_watchdog_iteration():
             timeout=8
         )
         if res.returncode != 0:
+            print(f"[Watchdog Error] docker ps exit {res.returncode}: {res.stderr.strip()}", file=sys.stderr)
             return
 
         for line in res.stdout.strip().split("\n"):
@@ -911,27 +1110,40 @@ def run_docker_watchdog_iteration():
                     _watchdog_last_action[c_name] = now
                     reason = "unhealthy" if is_unhealthy else "detenido (exited)"
                     print(f"[Watchdog] Contenedor {c_name} detectado en estado {reason}. Auto-reparando...", file=sys.stderr)
-                    
+
                     restart_res = subprocess.run(["docker", "restart", c_name], capture_output=True, text=True, timeout=25)
-                    action_msg = f"Watchdog auto-restauró el contenedor {c_name} (estado previo: {reason})."
-                    
-                    # Notificar proactivamente a Home Assistant y registrar alerta
+                    if restart_res.returncode == 0:
+                        title = f"Watchdog: {c_name} Auto-Restaurado"
+                        action_msg = f"Watchdog auto-restauró el contenedor {c_name} (estado previo: {reason})."
+                        sev = "warning"
+                    else:
+                        err_txt = (restart_res.stderr or restart_res.stdout or "").strip()[:200]
+                        print(f"[Watchdog Error] docker restart {c_name} exit {restart_res.returncode}: {err_txt}", file=sys.stderr)
+                        title = f"Watchdog: fallo al reiniciar {c_name}"
+                        action_msg = f"Watchdog no pudo reiniciar {c_name} (estado previo: {reason}, exit {restart_res.returncode}): {err_txt}"
+                        sev = "danger"
+
                     dispatch_ha_alert(
-                        title=f"Watchdog: {c_name} Auto-Restaurado",
+                        title=title,
                         message=action_msg,
-                        alert_type="watchdog_recovery",
-                        severity="warning"
+                        alert_type=f"watchdog_recovery_{c_name}",
+                        severity=sev
                     )
     except Exception as e:
         print(f"[Watchdog Error] {e}", file=sys.stderr)
 
 def get_fail2ban_status():
     banned_ips = []
-    total_banned = 0
-    currently_banned = 0
+    total_banned = None
+    currently_banned = None
+    active = False
+    error = None
     try:
         res = subprocess.run(["docker", "exec", "fail2ban", "fail2ban-client", "status", "sshd"], capture_output=True, text=True, timeout=5)
         if res.returncode == 0:
+            active = True
+            currently_banned = 0
+            total_banned = 0
             for line in res.stdout.split("\n"):
                 if "Currently banned:" in line:
                     currently_banned = int(line.split("Currently banned:")[1].strip())
@@ -942,25 +1154,29 @@ def get_fail2ban_status():
                     for ip in ips:
                         banned_ips.append({
                             "ip": ip,
-                            "jail": "sshd",
-                            "country": "Detectado",
-                            "attempts": 5,
-                            "time": "Reciente",
-                            "banExpires": "23 hr",
-                            "risk": "Crítico"
+                            "jail": "sshd"
                         })
-    except Exception:
-        pass
-    return {
-        "active": True,
+        else:
+            error = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:200]
+            print(f"[Fail2ban Error] exit {res.returncode}: {error}", file=sys.stderr)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        print(f"[Fail2ban Error] {error}", file=sys.stderr)
+    out = {
+        "active": active,
         "jail": "sshd",
         "currently_banned": currently_banned,
         "total_banned": total_banned,
         "banned_ips": banned_ips
     }
+    if error:
+        out["error"] = error
+    return out
+
 
 def get_docker_storage():
     containers = []
+    errors = []
     try:
         res = subprocess.run(["docker", "ps", "--size", "--format", "{{.Names}}\t{{.Size}}"], capture_output=True, text=True, timeout=5)
         if res.returncode == 0:
@@ -977,12 +1193,17 @@ def get_docker_storage():
                         "writable_layer": layer,
                         "virtual_size": virt
                     })
-    except Exception:
-        pass
+        else:
+            err = (res.stderr or f"exit {res.returncode}").strip()[:150]
+            errors.append(f"docker ps: {err}")
+            print(f"[Docker Storage Error] docker ps: {err}", file=sys.stderr)
+    except Exception as exc:
+        errors.append(f"docker ps: {type(exc).__name__}: {exc}")
+        print(f"[Docker Storage Error] docker ps: {exc}", file=sys.stderr)
 
-    total_images = "9.73 GB"
-    reclaimable = "8.64 GB"
-    reclaimable_pct = "88%"
+    total_images = None
+    reclaimable = None
+    reclaimable_pct = None
     try:
         res2 = subprocess.run(["docker", "system", "df"], capture_output=True, text=True, timeout=5)
         if res2.returncode == 0:
@@ -994,54 +1215,105 @@ def get_docker_storage():
                         reclaimable = parts[4]
                         if len(parts) >= 6:
                             reclaimable_pct = parts[5].strip("()")
-    except Exception:
-        pass
+        else:
+            err = (res2.stderr or f"exit {res2.returncode}").strip()[:150]
+            errors.append(f"docker df: {err}")
+            print(f"[Docker Storage Error] docker df: {err}", file=sys.stderr)
+    except Exception as exc:
+        errors.append(f"docker df: {type(exc).__name__}: {exc}")
+        print(f"[Docker Storage Error] docker df: {exc}", file=sys.stderr)
 
-    return {
+    out = {
         "containers": containers,
         "total_images_size": total_images,
         "reclaimable_images": reclaimable,
         "reclaimable_percent": reclaimable_pct
     }
+    if errors:
+        out["error"] = "; ".join(errors)
+    return out
 
-KNOWN_DEVICES = {
-    "02:00:00:00:00:01": {"hostname": "sagemcom-gateway", "type": "Gateway Fibertel/Claro", "vendor": "Sagemcom Broadband", "speed": "1 Gbps"},
-    "02:00:00:00:00:02": {"hostname": "lenovo-server", "type": "Servidor Homelab", "vendor": "Lenovo ThinkCentre", "speed": "1 Gbps Full"},
-    "02:00:00:00:00:03": {"hostname": "iPhone-11-Santino", "type": "Móvil Personal", "vendor": "Apple Inc.", "speed": "433 Mbps"},
-    "02:00:00:00:00:04": {"hostname": "Galaxy-A52-Personal", "type": "Móvil", "vendor": "Samsung Electronics", "speed": "390 Mbps"},
-    "02:00:00:00:00:05": {"hostname": "iPhone-15-Casa", "type": "Móvil", "vendor": "Apple Inc.", "speed": "520 Mbps"},
-    "02:00:00:00:00:06": {"hostname": "Notebook-HP-250G7", "type": "Laptop", "vendor": "HP Inc.", "speed": "866 Mbps"},
-    "02:00:00:00:00:07": {"hostname": "Moto-E7-Dashboard", "type": "Tablet / Panel", "vendor": "Motorola Mobility", "speed": "72 Mbps"},
-    "02:00:00:00:00:08": {"hostname": "Dispositivo-WiFi", "type": "Dispositivo LAN", "vendor": "Espressif WiFi", "speed": "150 Mbps"}
-}
+
+ALLOWED_RESTART_CONTAINERS = frozenset(CRITICAL_CONTAINERS)
+
+
+def get_docker_containers():
+    """Lista real de contenedores Docker via `docker ps -a --format '{{json .}}'`."""
+    try:
+        res = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{json .}}"],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:200]
+            print(f"[Docker Containers Error] {err}", file=sys.stderr)
+            return None, err
+        containers = []
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError as exc:
+                print(f"[Docker Containers JSON Error] {exc}", file=sys.stderr)
+                continue
+            containers.append({
+                "id": item.get("ID", ""),
+                "name": item.get("Names", ""),
+                "image": item.get("Image", ""),
+                "state": (item.get("State") or "").lower(),
+                "status": item.get("Status", ""),
+                "ports": item.get("Ports", "")
+            })
+        return containers, None
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        print(f"[Docker Containers Error] {err}", file=sys.stderr)
+        return None, err
+
+
+def get_ha_weather(entity_id="weather.forecast_casa"):
+    """Lee clima desde Home Assistant server-side sin exponer HA_TOKEN al frontend."""
+    ha_token = load_ha_token()
+    if not ha_token:
+        print("[Weather Warning] HA_TOKEN no configurado en entorno/.env", file=sys.stderr)
+        return None, "HA_TOKEN no configurado"
+    url = f"http://127.0.0.1:8123/api/states/{entity_id}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {ha_token}",
+            "Accept": "application/json"
+        }
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            if not (200 <= resp.status < 300):
+                err = f"HTTP {resp.status}"
+                print(f"[Weather Error] {err}", file=sys.stderr)
+                return None, err
+            data = json.loads(resp.read().decode("utf-8"))
+        attrs = data.get("attributes") if isinstance(data.get("attributes"), dict) else {}
+        return {
+            "temp": attrs.get("temperature"),
+            "condition": data.get("state"),
+            "humidity": attrs.get("humidity"),
+            "updated_at": data.get("last_updated") or data.get("last_changed"),
+            "entity_id": data.get("entity_id") or entity_id
+        }, None
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        print(f"[Weather Error] {err}", file=sys.stderr)
+        return None, err
+
 
 def get_network_devices():
+    known_devices = load_known_devices()
     devices = []
-    # Always include Gateway and Server Host
-    devices.append({
-        "hostname": "sagemcom-gateway",
-        "ip": "192.168.1.1",
-        "mac": "02:00:00:00:00:01",
-        "type": "Gateway Fibertel/Claro",
-        "lease": "Estática",
-        "iface": "WAN / LAN 1",
-        "vendor": "Sagemcom Broadband",
-        "speed": "1 Gbps",
-        "status": "online"
-    })
-    devices.append({
-        "hostname": "lenovo-server",
-        "ip": "192.168.1.100",
-        "mac": "02:00:00:00:00:02",
-        "type": "Servidor Homelab (Host)",
-        "lease": "Estática (DHCP Res)",
-        "iface": "wlp3s0 (WiFi) / eth0",
-        "vendor": "Lenovo ThinkCentre",
-        "speed": "1 Gbps Full",
-        "status": "online"
-    })
-
-    seen_ips = {"192.168.1.1", "192.168.1.100"}
+    seen_ips = set()
     try:
         with open("/proc/net/arp", "r") as f:
             for line in f:
@@ -1051,31 +1323,30 @@ def get_network_devices():
                     mac = parts[3].lower()
                     flags = parts[2]
                     dev = parts[5]
-                    if dev != "wlp3s0" and dev != "enp8s0":
+                    if dev not in ("wlp3s0", "enp8s0"):
                         continue
                     if mac == "00:00:00:00:00:00" or ip in seen_ips:
                         continue
                     seen_ips.add(ip)
-                    meta = KNOWN_DEVICES.get(mac, {
+                    meta = known_devices.get(mac, {
                         "hostname": f"device-{ip.split('.')[-1]}",
                         "type": "Dispositivo LAN",
-                        "vendor": "Genérico / LAN",
-                        "speed": "100 Mbps"
+                        "vendor": None
                     })
                     is_online = (flags == "0x2")
                     devices.append({
-                        "hostname": meta["hostname"],
+                        "hostname": meta.get("hostname", f"device-{ip.split('.')[-1]}"),
                         "ip": ip,
                         "mac": mac.upper(),
-                        "type": meta["type"],
-                        "lease": "Dinámica (DHCP)",
+                        "type": meta.get("type", "Dispositivo LAN"),
+                        "lease": None,
                         "iface": dev,
-                        "vendor": meta["vendor"],
-                        "speed": meta["speed"],
+                        "vendor": meta.get("vendor"),
+                        "speed": None,
                         "status": "online" if is_online else "idle"
                     })
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[Network Devices Error] /proc/net/arp: {exc}", file=sys.stderr)
     return devices
 
 # -------------------------------------------------------------
@@ -1084,53 +1355,62 @@ def get_network_devices():
 def get_pihole_live_stats():
     res = {
         "status": "offline",
-        "blocking_enabled": True,
-        "domains_being_blocked": 79747,
-        "queries_today": 0,
-        "blocked_today": 0,
-        "percent_blocked": 0.0,
+        "blocking_enabled": None,
+        "domains_being_blocked": None,
+        "queries_today": None,
+        "blocked_today": None,
+        "percent_blocked": None,
         "dns_ip": "192.168.1.100"
     }
-    
+    errors = []
+
     # 1. Check status from pihole CLI
     try:
         proc = subprocess.run(["pihole", "status"], capture_output=True, text=True, timeout=3)
-        if "blocking is enabled" in proc.stdout:
+        out_txt = (proc.stdout or "").lower()
+        if "blocking is enabled" in out_txt:
             res["blocking_enabled"] = True
             res["status"] = "active"
-        elif "blocking is disabled" in proc.stdout:
+        elif "blocking is disabled" in out_txt:
             res["blocking_enabled"] = False
             res["status"] = "paused"
-        else:
+        elif proc.returncode == 0:
             res["status"] = "running"
-    except Exception:
-        pass
+        else:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:150]
+            errors.append(f"pihole status: {err}")
+            print(f"[Pi-hole CLI Error] {err}", file=sys.stderr)
+    except Exception as exc:
+        errors.append(f"pihole status: {type(exc).__name__}: {exc}")
+        print(f"[Pi-hole CLI Error] {exc}", file=sys.stderr)
 
     # 2. Gravity DB (domains blocked)
+    c = None
     try:
-        c = sqlite3.connect("file:/etc/pihole/gravity.db?mode=ro", uri=True, timeout=1.0)
+        c = sqlite3.connect("file:/etc/pihole/gravity.db?mode=ro", uri=True, timeout=5.0)
         cur = c.cursor()
         cur.execute("SELECT COUNT(*) FROM gravity")
         res["domains_being_blocked"] = cur.fetchone()[0]
-        c.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        errors.append(f"gravity.db: {type(exc).__name__}: {exc}")
+        print(f"[Pi-hole Gravity Error] {exc}", file=sys.stderr)
+    finally:
+        if c is not None:
+            c.close()
 
-    # 3. FTL DB (queries today)
+    # 3. FTL DB (queries today en hora Argentina)
+    c = None
     try:
-        c = sqlite3.connect("file:/etc/pihole/pihole-FTL.db?mode=ro", uri=True, timeout=1.0)
+        c = sqlite3.connect("file:/etc/pihole/pihole-FTL.db?mode=ro", uri=True, timeout=5.0)
         cur = c.cursor()
-        midnight = int(time.time()) - (int(time.time()) % 86400)
-        
-        # Today's total queries
+        midnight = int(now_ar().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
         cur.execute("SELECT COUNT(id) FROM queries WHERE timestamp >= ?", (midnight,))
         today_total = cur.fetchone()[0]
-        
-        # Today's blocked queries
+
         cur.execute("SELECT COUNT(id) FROM queries WHERE timestamp >= ? AND status IN (1, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16)", (midnight,))
         today_blocked = cur.fetchone()[0]
-        
-        # Fallback to last 24h if server was just restarted
+
         if today_total == 0:
             last24h = int(time.time()) - 86400
             cur.execute("SELECT COUNT(id) FROM queries WHERE timestamp >= ?", (last24h,))
@@ -1141,10 +1421,15 @@ def get_pihole_live_stats():
         res["queries_today"] = today_total
         res["blocked_today"] = today_blocked
         res["percent_blocked"] = round((today_blocked / today_total * 100), 1) if today_total > 0 else 0.0
-        c.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        errors.append(f"pihole-FTL.db: {type(exc).__name__}: {exc}")
+        print(f"[Pi-hole FTL Error] {exc}", file=sys.stderr)
+    finally:
+        if c is not None:
+            c.close()
 
+    if errors:
+        res["error"] = "; ".join(errors)
     return res
 
 # -------------------------------------------------------------
@@ -1215,11 +1500,11 @@ def check_pc_bridge_online():
 
 GEMINI_CLOUD_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-flash-lite-latest"]
 
-def _gemini_single_call(model, key, prompt, temperature, max_tokens, timeout):
+def _gemini_single_call(model, key, prompt, temperature, max_tokens, timeout, mime="application/json"):
     t0 = time.time()
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens, "responseMimeType": "application/json"}
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens, "responseMimeType": mime}
     }).encode("utf-8")
     req = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
                                  data=payload, headers={"Content-Type": "application/json"})
@@ -1239,121 +1524,65 @@ def _gemini_single_call(model, key, prompt, temperature, max_tokens, timeout):
         "latency_ms": int((time.time() - t0) * 1000)
     }
 
-def _gemini_cloud_cascade(prompt, purpose, temperature, max_tokens, grace=4, hard_timeout=45):
-    """
-    Carrera en paralelo contra la API de Google (cuota gratuita). Antes era secuencial y los modelos
-    saturados (3.8 colgado 60 s, 3.6 con 503 a los 23 s) hacian esperar mas de un minuto.
-    Devuelve el modelo de mayor prioridad que responda; si ya respondio uno peor, espera a los mejores
-    como maximo `grace` segundos.
-    """
-    key = load_gemini_key()
-    if not key:
-        return {"status": "error", "message": "Ni PC Bridge ni API Key de Google configuradas"}
-    t0 = time.time()
-    results, errors = {}, {}
-    pool = ThreadPoolExecutor(max_workers=len(GEMINI_CLOUD_MODELS))
-    futures = {pool.submit(_gemini_single_call, m, key, prompt, temperature, max_tokens, hard_timeout): m for m in GEMINI_CLOUD_MODELS}
-    first_ok_at = None
-    best = None
-    while time.time() - t0 < hard_timeout + 2:
-        for fut, m in futures.items():
-            if fut.done() and m not in results and m not in errors:
-                try:
-                    results[m] = fut.result()
-                    first_ok_at = first_ok_at or time.time()
-                except Exception as e:
-                    errors[m] = str(e)
-        best = next((m for m in GEMINI_CLOUD_MODELS if m in results), None)
-        if best:
-            higher_pending = any(m not in results and m not in errors for m in GEMINI_CLOUD_MODELS[:GEMINI_CLOUD_MODELS.index(best)])
-            if not higher_pending or time.time() - first_ok_at >= grace:
-                break
-        elif len(errors) == len(GEMINI_CLOUD_MODELS):
-            break
-        time.sleep(0.15)
-    pool.shutdown(wait=False)
-    if not best:
-        return {"status": "error", "message": f"Inferencia fallida: {'; '.join(f'{m}: {e[:60]}' for m, e in errors.items()) or 'timeout'}"}
-    out = results[best]
+def _log_ai_usage(ts, model, prompt_tokens, completion_tokens, total_tokens, purpose, latency_ms, status):
+    conn = None
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=10)
+        conn = db_connect()
         conn.execute("""
             INSERT INTO ai_usage_logs (timestamp, model, prompt_tokens, completion_tokens, total_tokens, purpose, latency_ms, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (int(t0), out["model"], out["prompt_tokens"], out["completion_tokens"], out["total_tokens"], purpose, int((time.time() - t0) * 1000), "ok"))
+        """, (int(ts), model, int(prompt_tokens or 0), int(completion_tokens or 0), int(total_tokens or 0), purpose, int(latency_ms or 0), status))
         conn.commit()
-        conn.close()
-    except Exception:
-        pass
-    out["latency_ms"] = int((time.time() - t0) * 1000)
-    return out
+    except Exception as exc:
+        print(f"[AI Usage Log Error] {exc}", file=sys.stderr)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
-def execute_hybrid_ai(prompt, purpose="General", temperature=0.1, max_tokens=800, timeout=40, prefer_cloud=False):
+def _gemini_cloud_cascade(prompt, purpose, temperature, max_tokens, grace=4, hard_timeout=45, mime="application/json"):
     """
-    Hybrid Zero-Touch AI Engine:
-    1. Si la PC de escritorio esta encendida: delega la inferencia via Tailscale
-       al micro-puente de Antigravity CLI ('agy') usando Gemini 3.8 Flash (High) sin saturacion.
-    2. Si la PC esta apagada o suspendida: conmuta inmediatamente a la cascada de nube
-       directa de Google (gemini-3.8-flash -> gemini-3.6-flash -> gemini-3.5-flash -> gemini-flash-lite-latest).
+    Cascada secuencial contra la API directa de Google (cuota gratuita).
+    Evita disparar 4 modelos en paralelo (ahorra 4x de cuota) y registra cada intento en ai_usage_logs.
+    `grace` se mantiene en la firma por compatibilidad con llamadores existentes.
     """
-    now = int(time.time())
+    key = load_gemini_key()
+    if not key:
+        return {"status": "error", "message": "API Key de Google no configurada"}
     t0 = time.time()
-
-    # 0. prefer_cloud (documentos): la API directa responde en segundos; el CLI de la PC tarda 20-70 s en arrancar
-    cloud_res = None
-    if prefer_cloud:
-        cloud_res = _gemini_cloud_cascade(prompt, purpose, temperature, max_tokens)
-        if cloud_res.get("status") == "ok":
-            return cloud_res
-
-    # 1. Prioridad: PC Bridge con Antigravity CLI (Gemini 3.8 Flash High)
-    bridge_url = check_pc_bridge_online()
-    if bridge_url:
+    errors = {}
+    for idx, model in enumerate(GEMINI_CLOUD_MODELS):
+        elapsed = time.time() - t0
+        remaining = hard_timeout - elapsed
+        if remaining <= 1:
+            errors[model] = "timeout global agotado"
+            break
+        models_left = len(GEMINI_CLOUD_MODELS) - idx
+        per_call_timeout = max(5, min(25, remaining if models_left == 1 else remaining / max(1, min(models_left, 2))))
+        call_t0 = time.time()
         try:
-            payload = json.dumps({
-                "prompt": prompt,
-                "model": "gemini-3.8-flash-high",
-                "timeout": timeout
-            }).encode("utf-8")
-            req = urllib.request.Request(f"{bridge_url}/infer", data=payload, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout + 15) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-                if res.get("status") == "ok":
-                    latency_ms = int((time.time() - t0) * 1000)
-                    out_text = res.get("output", "")
-                    p_tokens = len(prompt) // 4
-                    c_tokens = len(out_text) // 4
-                    t_tokens = p_tokens + c_tokens
+            out = _gemini_single_call(model, key, prompt, temperature, max_tokens, per_call_timeout, mime)
+            call_ms = int((time.time() - call_t0) * 1000)
+            _log_ai_usage(call_t0, out["model"], out["prompt_tokens"], out["completion_tokens"], out["total_tokens"], purpose, call_ms, "ok")
+            out["latency_ms"] = int((time.time() - t0) * 1000)
+            return out
+        except Exception as exc:
+            call_ms = int((time.time() - call_t0) * 1000)
+            err_msg = f"{type(exc).__name__}: {exc}"
+            errors[model] = err_msg
+            print(f"[Gemini Cascade Error] {model}: {err_msg}", file=sys.stderr)
+            _log_ai_usage(call_t0, f"{model} [Cloud]", 0, 0, 0, purpose, call_ms, "error")
+    return {"status": "error", "message": f"Inferencia fallida: {'; '.join(f'{m}: {e[:60]}' for m, e in errors.items()) or 'timeout'}"}
 
-                    try:
-                        conn = sqlite3.connect(DB_PATH)
-                        cur = conn.cursor()
-                        cur.execute("""
-                            INSERT INTO ai_usage_logs (timestamp, model, prompt_tokens, completion_tokens, total_tokens, purpose, latency_ms, status)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (now, "gemini-3.8-flash-high [PC Bridge]", p_tokens, c_tokens, t_tokens, purpose, latency_ms, "ok"))
-                        conn.commit()
-                        conn.close()
-                    except Exception:
-                        pass
 
-                    return {
-                        "status": "ok",
-                        "model": "Gemini 3.8 Flash (High) [PC Bridge]",
-                        "engine": "pc-bridge",
-                        "text": out_text,
-                        "prompt_tokens": p_tokens,
-                        "completion_tokens": c_tokens,
-                        "total_tokens": t_tokens,
-                        "latency_ms": latency_ms
-                    }
-        except Exception as bridge_err:
-            print(f"[AI Hybrid Engine] Fallo en PC Bridge, conmutando a nube directa: {bridge_err}", file=sys.stderr)
-
-    if prefer_cloud:
-        return cloud_res or {"status": "error", "message": "Nube y PC Bridge no disponibles"}
-    return _gemini_cloud_cascade(prompt, purpose, temperature, max_tokens)
+def execute_hybrid_ai(prompt, purpose="General", temperature=0.1, max_tokens=800, timeout=40, prefer_cloud=True, mime="application/json"):
+    """
+    Motor de IA: SIEMPRE la API directa de Google (cascada con API key, la ruta soportada por los ToS).
+    Ya no delega a 'agy -p' del PC Bridge: los procesos automaticos (resumen matutino, verificador,
+    rastreo) no deben usar el login personal de Antigravity. `prefer_cloud` se conserva por
+    compatibilidad con los llamadores y se ignora.
+    """
+    return _gemini_cloud_cascade(prompt, purpose, temperature, max_tokens, hard_timeout=max(45, timeout), mime=mime)
 
 
 def load_santino_profile():
@@ -2351,6 +2580,38 @@ def extract_raw_jobs_from_target(t):
                         break
                     time.sleep(1.0)
 
+        # 5c. AD-CAP (portal de carreras propio; Next.js server-rendered, todas las búsquedas en una página)
+        elif "ad-cap.com.ar" in t_url:
+            html = http_get_text("https://www.ad-cap.com.ar/carreras/busquedas", timeout=30)
+            seen_ad = set()
+            for art in re.findall(r'<article.*?</article>', html, re.S):
+                h_m = re.search(r'<h3[^>]*>(.*?)</h3>', art, re.S)
+                l_m = re.search(r'href="(/carreras/busquedas/aplicar/[^"?#]+)', art)
+                if not h_m or not l_m or l_m.group(1) in seen_ad:
+                    continue
+                seen_ad.add(l_m.group(1))
+                area_m = re.search(r'<span[^>]*>(.*?)</span>', h_m.group(1), re.S)
+                area = html_unescape(re.sub(r'<.*?>', '', area_m.group(1))).strip(' - ') if area_m else ""
+                title = html_unescape(re.sub(r'<.*?>', '', re.sub(r'<span.*?</span>', '', h_m.group(1), flags=re.S))).strip()
+                tl = title.lower()
+                if len(title) < 5 or any(b in tl for b in NON_TECH_BLACKLIST) or is_senior_role(tl):
+                    continue
+                if has_experience_requirement(tl):
+                    continue
+                entry_label = entry_level_label(tl)
+                if not entry_label or is_full_time_only(tl):
+                    continue
+                jobs.append({
+                    "target_id": t_id,
+                    "target_name": t_name,
+                    "title": title[:90],
+                    "company": "AD-CAP",
+                    "modality": f"{entry_label} / {area}" if area else entry_label,
+                    "location": "Buenos Aires, Argentina",
+                    "skills": "",
+                    "link": canonicalize_job_url("https://www.ad-cap.com.ar" + l_m.group(1))
+                })
+
         # 6. GENERIC FALLBACK
         else:
             req = urllib.request.Request(t_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
@@ -2398,8 +2659,8 @@ def extract_raw_jobs_from_target(t):
 
 def run_agent_job_scraper(target_id=None, force=True):
     key = load_gemini_key()
-    if not key and not check_pc_bridge_online():
-        return {"status": "error", "message": "Ni PC Bridge ni API Key configuradas"}
+    if not key:
+        return {"status": "error", "message": "API Key de Google no configurada"}
 
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -3014,10 +3275,10 @@ def get_top_companies_payload():
 
 
 # ---------------------------------------------------------------------------------------------
-# VERIFICADOR DE OFERTAS (PC Bridge + Gemini 3.8 Flash via Antigravity CLI)
-# Cada 3 h, si la PC esta prendida, abre el aviso real de cada oferta activa, extrae el texto
-# completo y Gemini decide si el candidato puede postularse. Las que no sirven se archivan con el
-# motivo (las ya postuladas solo se marcan). Si la PC esta apagada, no hace nada.
+# VERIFICADOR DE OFERTAS (API de Gemini con key; no usa Antigravity CLI)
+# Cada 3 h abre el aviso real de cada oferta activa, extrae el texto completo y Gemini (API)
+# decide si el candidato puede postularse. Las que no sirven se archivan con el motivo
+# (las ya postuladas solo se marcan). No depende de que la PC este prendida.
 # ---------------------------------------------------------------------------------------------
 
 VERIFY_VERDICTS = ["ok", "cerrada", "full_time", "fuera_de_zona", "pide_experiencia", "requiere_graduado", "no_it"]
@@ -3123,7 +3384,7 @@ _VERIFY_SCHEMA = {
     "required": ["resultados"]
 }
 
-def _verify_batch_with_pc(bridge_url, items):
+def _verify_batch_with_cloud(items):
     """items: [{id, title, company, location, text}] -> {id: (veredicto, motivo)}"""
     avisos = "\n\n".join(
         f"=== OFERTA id={it['id']} ===\nPuesto: {it['title']}\nEmpresa: {it['company']}\nUbicación: {it['location'] or 'no informada'}\n"
@@ -3146,14 +3407,10 @@ Para cada oferta elegí UN veredicto:
 Respondé SOLO el JSON {{"resultados": [{{"id": <id>, "veredicto": "...", "motivo": "..."}}]}} con una entrada por oferta.
 
 {avisos}"""
-    payload = json.dumps({"prompt": prompt, "model": "gemini-3.8-flash-high",
-                          "timeout": 240, "json_schema": _VERIFY_SCHEMA}).encode("utf-8")
-    req = urllib.request.Request(f"{bridge_url}/infer", data=payload, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=290) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
+    res = execute_hybrid_ai(prompt, purpose="Verificador de ofertas", temperature=0.1, max_tokens=1500, timeout=60)
     if res.get("status") != "ok":
-        raise RuntimeError(res.get("message", "bridge error"))
-    raw = res.get("output", "")
+        raise RuntimeError(res.get("message", "cloud error"))
+    raw = res.get("text", "")
     start, end = raw.find("{"), raw.rfind("}")
     data = json.loads(raw[start:end + 1]) if start != -1 and end > start else {}
     out = {}
@@ -3165,8 +3422,8 @@ Respondé SOLO el JSON {{"resultados": [{{"id": <id>, "veredicto": "...", "motiv
             continue
     return out
 
-def verify_findings_with_pc(max_items=36, batch_size=2, force=False):
-    """Revisa las ofertas activas no verificadas en las ultimas 24 h. Solo corre con el PC Bridge online."""
+def verify_findings_with_pc(max_items=36, batch_size=4, force=False):
+    """Revisa las ofertas activas no verificadas en las ultimas 24 h, con la API de Gemini."""
     with _verify_lock:
         if _verify_state["running"]:
             return {"status": "busy"}
@@ -3174,9 +3431,6 @@ def verify_findings_with_pc(max_items=36, batch_size=2, force=False):
     checked = archived = 0
     ran = False
     try:
-        bridge_url = check_pc_bridge_online()
-        if not bridge_url:
-            return {"status": "skipped", "message": "PC apagada: el verificador corre cuando el PC Bridge está online"}
         ran = True
         now = int(time.time())
         conn = sqlite3.connect(DB_PATH, timeout=60)
@@ -3196,21 +3450,28 @@ def verify_findings_with_pc(max_items=36, batch_size=2, force=False):
             else:
                 pending.append({"id": fid, "title": title, "company": company, "location": page_loc or loc, "text": text, "page_loc": page_loc})
             time.sleep(1.5)
+        fails = 0
         for i in range(0, len(pending), batch_size):
             batch = pending[i:i + batch_size]
+            if i:
+                time.sleep(6)  # cuota de la API: la cascada dispara 4 modelos por llamada
             try:
-                decisions.update(_verify_batch_with_pc(bridge_url, batch))
+                decisions.update(_verify_batch_with_cloud(batch))
+                fails = 0
             except Exception as e:
                 _verify_state["last_error"] = str(e)[:200]
                 print(f"[Verifier] batch error: {e}", file=sys.stderr)
-                if not check_pc_bridge_online():
-                    break
-                # reintento de a una (lote mas chico = menos timeout); si vuelve a fallar queda para la proxima pasada
-                for it in batch:
-                    try:
-                        decisions.update(_verify_batch_with_pc(bridge_url, [it]))
-                    except Exception as e2:
-                        print(f"[Verifier] retry error #{it['id']}: {e2}", file=sys.stderr)
+                fails += 1
+                if fails >= 3:
+                    break  # la API esta caida o sin cuota: queda para la proxima pasada
+                if len(batch) > 1:
+                    # reintento de a una; si vuelve a fallar queda para la proxima pasada
+                    for it in batch:
+                        time.sleep(6)
+                        try:
+                            decisions.update(_verify_batch_with_cloud([it]))
+                        except Exception as e2:
+                            print(f"[Verifier] retry error #{it['id']}: {e2}", file=sys.stderr)
         page_locs = {p["id"]: p["page_loc"] for p in pending if p.get("page_loc")}
         conn = sqlite3.connect(DB_PATH, timeout=60)
         applied_ids = {r[0] for r in rows if r[5]}
@@ -3238,11 +3499,11 @@ def verify_findings_with_pc(max_items=36, batch_size=2, force=False):
             _verify_state["last_run"] = int(time.time())
 
 def offer_verifier_loop():
-    """Cada 30 min mira si la PC esta prendida; corre una pasada completa como maximo cada 3 h."""
+    """Cada 30 min revisa si toca; corre una pasada completa como maximo cada 3 h (API de Gemini)."""
     time.sleep(300)
     while True:
         try:
-            if time.time() - _verify_state["last_run"] >= VERIFY_INTERVAL and check_pc_bridge_online():
+            if time.time() - _verify_state["last_run"] >= VERIFY_INTERVAL:
                 verify_findings_with_pc()
         except Exception as e:
             print(f"[Verifier Loop Error] {e}", file=sys.stderr)
@@ -3281,25 +3542,38 @@ def telemetry_collector_loop():
             disk = read_disk()
             net = read_network_rates()
             ping = read_ping_ms()
-            
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
-                INSERT INTO metrics (timestamp, cpu_percent, ram_used_mb, ram_total_mb, temp_c, disk_used_gb, disk_total_gb, net_rx_kbps, net_tx_kbps, ping_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (ts, cpu, mem["used_mb"], mem["total_mb"], temp, disk["used_gb"], disk["total_gb"], net["rx_kbps"], net["tx_kbps"], ping))
-            
-            # Retention: purge older than 30 days
-            cutoff = ts - (30 * 86400)
-            cur.execute("DELETE FROM metrics WHERE timestamp < ?", (cutoff,))
-            conn.commit()
-            conn.close()
+
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    INSERT INTO metrics (timestamp, cpu_percent, ram_used_mb, ram_total_mb, temp_c, disk_used_gb, disk_total_gb, net_rx_kbps, net_tx_kbps, ping_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    ts,
+                    cpu,
+                    mem["used_mb"] if mem else None,
+                    mem["total_mb"] if mem else None,
+                    temp,
+                    disk["used_gb"] if disk else None,
+                    disk["total_gb"] if disk else None,
+                    net["rx_kbps"] if net else None,
+                    net["tx_kbps"] if net else None,
+                    ping
+                ))
+
+                # Retention: purge older than 30 days
+                cutoff = ts - (30 * 86400)
+                cur.execute("DELETE FROM metrics WHERE timestamp < ?", (cutoff,))
+                conn.commit()
+            finally:
+                conn.close()
 
             # -------------------------------------------------------------
             # PROACTIVE ALERT EVALUATION (Zero-Polling Push)
             # -------------------------------------------------------------
-            # 1. Temperatura CPU > 75°C
-            if temp >= 75.0:
+            # 1. Temperatura CPU >= 75°C
+            if temp is not None and temp >= 75.0:
                 dispatch_ha_alert(
                     title="Alerta Térmica: CPU Elevada",
                     message=f"La temperatura del servidor Lenovo alcanzó {temp}°C (umbral: 75°C).",
@@ -3308,20 +3582,20 @@ def telemetry_collector_loop():
                     metric_val=temp
                 )
 
-            # 2. Uso de RAM > 90%
-            if mem.get("percent", 0.0) >= 90.0:
+            # 2. Uso de RAM >= 90%
+            if mem and mem.get("percent") is not None and mem["percent"] >= 90.0:
                 dispatch_ha_alert(
                     title="Alerta de Recursos: RAM Crítica",
                     message=f"El uso de memoria RAM alcanzó {mem['percent']}% ({mem['used_mb']} MB / {mem['total_mb']} MB).",
                     alert_type="high_ram",
                     severity="danger",
-                    metric_val=mem.get("percent", 0.0)
+                    metric_val=mem["percent"]
                 )
 
             # 3. Fail2ban: más de 10 intrusiones bloqueadas
             try:
                 f2b = get_fail2ban_status()
-                cur_banned = f2b.get("currently_banned", 0)
+                cur_banned = f2b.get("currently_banned") or 0
                 if cur_banned >= 10:
                     dispatch_ha_alert(
                         title="Alerta de Seguridad: Múltiples Intrusiones SSH",
@@ -3330,32 +3604,33 @@ def telemetry_collector_loop():
                         severity="warning",
                         metric_val=float(cur_banned)
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[Collector Fail2ban Error] {exc}", file=sys.stderr)
 
             # -------------------------------------------------------------
-            # DOCKER RECOVERY WATCHDOG (Cada 30-60 segundos)
+            # DOCKER RECOVERY WATCHDOG (Cada 60 segundos)
             # -------------------------------------------------------------
             run_docker_watchdog_iteration()
 
             # -------------------------------------------------------------
-            # RESUMEN MATUTINO EJECUTIVO (08:00 AM) VIA PUSH & AI
+            # RESUMEN MATUTINO EJECUTIVO (08:00 AM AR) — 1 corrida/día
             # -------------------------------------------------------------
-            now_dt = datetime.now()
-            if now_dt.hour == 8 and now_dt.minute <= 5:
+            now_dt = now_ar()
+            today_str = now_dt.strftime("%Y-%m-%d")
+            if now_dt.hour == 8 and _last_briefing_date != today_str and not _briefing_running:
                 try:
                     threading.Thread(target=generate_and_dispatch_morning_briefing, daemon=True).start()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[Collector Briefing Thread Error] {exc}", file=sys.stderr)
 
             # -------------------------------------------------------------
-            # LIMPIEZA GFS DE BACKUPS (Ejecuta cada noche a las 03:30 AM)
+            # LIMPIEZA GFS DE BACKUPS (03:30 AM AR) — 1 corrida/día
             # -------------------------------------------------------------
-            if now_dt.hour == 3 and now_dt.minute <= 5:
+            if now_dt.hour == 3 and now_dt.minute >= 30 and _last_gfs_date != today_str:
                 try:
                     apply_gfs_retention_policy()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[Collector GFS Error] {exc}", file=sys.stderr)
 
             # -------------------------------------------------------------
             # AUTO SPEEDTEST & LATENCY SAMPLER (Cada 4 horas / 240 iteraciones)
@@ -3373,13 +3648,33 @@ def telemetry_collector_loop():
 # 2. HTTP HANDLER
 # -------------------------------------------------------------
 class HomelabAPIHandler(BaseHTTPRequestHandler):
+    def _send_cors_headers(self):
+        origin = self.headers.get("Origin") if self.headers else None
+        if origin and _is_allowed_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Token")
+
+    def _check_api_token(self):
+        expected = load_api_token()
+        if not expected:
+            return True
+        provided = (self.headers.get("X-API-Token") or "").strip() if self.headers else ""
+        if not provided and self.headers:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+        if provided and hmac.compare_digest(provided, expected):
+            return True
+        self._send_json({"status": "error", "error": "No autorizado"}, 401)
+        return False
+
     def _send_json(self, data, status=200):
         body = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self._send_cors_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -3400,9 +3695,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self._send_cors_headers()
         self.end_headers()
 
     def do_GET(self):
@@ -3452,15 +3745,22 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             duration = seconds_map.get(range_val, 86400)
             since = now - duration
 
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT timestamp, cpu_percent, ram_used_mb, temp_c, disk_used_gb, net_rx_kbps, net_tx_kbps, ping_ms
-                FROM metrics
-                WHERE timestamp >= ?
-                ORDER BY timestamp ASC
-            """, (since,))
-            rows = cur.fetchall()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                # Una sola query cubre ventana actual + 24h previas para comparativa sin N+1
+                cur.execute("""
+                    SELECT timestamp, cpu_percent, ram_used_mb, temp_c, disk_used_gb, net_rx_kbps, net_tx_kbps, ping_ms
+                    FROM metrics
+                    WHERE timestamp >= ?
+                    ORDER BY timestamp ASC
+                """, (since - 86400 - 300,))
+                all_rows = cur.fetchall()
+            finally:
+                conn.close()
+
+            all_ts = [r[0] for r in all_rows]
+            rows = [r for r in all_rows if r[0] >= since]
 
             # Downsample if too many points for smooth rendering
             max_points = 24 if range_val == "24h" else 30
@@ -3475,42 +3775,42 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
 
             for r in sampled:
                 ts = r[0]
-                t_str = datetime.fromtimestamp(ts).strftime("%H:%M" if range_val in ["1h", "24h"] else "%d/%m")
-                
-                # Yesterday's real measurement lookup
+                t_str = fromtimestamp_ar(ts).strftime("%H:%M" if range_val in ["1h", "24h"] else "%d/%m")
+
+                # Busqueda binaria O(log N) del registro real mas cercano a ts - 86400 (±300s)
                 prev_ts = ts - 86400
-                cur.execute("""
-                    SELECT cpu_percent FROM metrics
-                    WHERE timestamp BETWEEN ? AND ?
-                    ORDER BY ABS(timestamp - ?) ASC LIMIT 1
-                """, (prev_ts - 300, prev_ts + 300, prev_ts))
-                prev_row = cur.fetchone()
-                prev_cpu = round(prev_row[0], 1) if prev_row and prev_row[0] is not None else max(0.0, round((r[1] or 14.0) * 0.9, 1))
+                idx = bisect_left(all_ts, prev_ts)
+                best_prev = None
+                best_diff = 301
+                for cand in (idx - 1, idx):
+                    if 0 <= cand < len(all_rows):
+                        diff = abs(all_rows[cand][0] - prev_ts)
+                        if diff < best_diff and all_rows[cand][1] is not None:
+                            best_diff = diff
+                            best_prev = round(all_rows[cand][1], 1)
 
                 cpu_series.append({
                     "time": t_str,
-                    "val": round(r[1] or 14.0, 1),
-                    "prevVal": prev_cpu
+                    "val": round(r[1], 1) if r[1] is not None else None,
+                    "prevVal": best_prev
                 })
                 ram_series.append({
                     "time": t_str,
-                    "val": round((r[2] or 1750.0) / 1024.0, 2)
+                    "val": round(r[2] / 1024.0, 2) if r[2] is not None else None
                 })
                 temp_series.append({
                     "time": t_str,
-                    "val": round(r[3] or 54.0, 1)
+                    "val": round(r[3], 1) if r[3] is not None else None
                 })
                 net_series.append({
                     "time": t_str,
-                    "val": round(r[5] or 24.0, 1),
-                    "val2": round(r[6] or 8.0, 1)
+                    "val": round(r[5], 1) if r[5] is not None else None,
+                    "val2": round(r[6], 1) if r[6] is not None else None
                 })
                 latency_series.append({
                     "time": t_str,
-                    "val": round(r[7] or 33.5, 1)
+                    "val": round(r[7], 1) if r[7] is not None else None
                 })
-
-            conn.close()
 
             self._send_json({
                 "range": range_val,
@@ -3574,39 +3874,69 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 self._send_json({"status": "error", "message": str(e)}, 500)
                 return
 
+        # 3b. DOCKER CONTAINERS (reemplazo seguro de /api/portainer/)
+        if path == "/api/v1/docker/containers":
+            containers, err = get_docker_containers()
+            if err is not None:
+                self._send_json({"status": "error", "error": err, "containers": []}, 503)
+                return
+            self._send_json({"status": "ok", "containers": containers, "count": len(containers)})
+            return
+
+        # 3c. WEATHER SERVER-SIDE VIA HA (reemplazo seguro de /api/ha/states)
+        if path == "/api/v1/weather":
+            weather, err = get_ha_weather()
+            if err is not None:
+                self._send_json({
+                    "status": "error",
+                    "temp": None,
+                    "condition": None,
+                    "humidity": None,
+                    "updated_at": None,
+                    "error": err
+                }, 503)
+                return
+            self._send_json({"status": "ok", **weather})
+            return
+
         # 4. CONTAINER LOGS
         if path == "/api/v1/docker/logs":
-            container = query.get("container", ["dashboard"])[0]
-            lines = query.get("lines", ["50"])[0]
+            container = query.get("container", ["dashboard"])[0].strip()
+            if not CONTAINER_NAME_RE.match(container):
+                self._send_json({"status": "error", "message": "Nombre de contenedor inválido", "lines": []}, 400)
+                return
             try:
-                import re
+                lines_int = max(1, min(200, int(query.get("lines", ["50"])[0])))
+            except ValueError:
+                self._send_json({"status": "error", "message": "Parámetro lines inválido", "lines": []}, 400)
+                return
+            try:
                 c_clean = container.lower().replace("c_", "").replace("-", "")
                 if "pihole" in c_clean:
-                    res = subprocess.run(["journalctl", "-u", "pihole-FTL", "-b", "--no-pager", "-n", str(lines)], capture_output=True, text=True, timeout=5)
-                    log_text = (res.stdout if res.returncode == 0 else "").strip()
+                    res = subprocess.run(["journalctl", "-u", "pihole-FTL", "-b", "--no-pager", "-n", str(lines_int)], capture_output=True, text=True, timeout=5)
                 elif "cloudflared" in c_clean:
-                    res = subprocess.run(["journalctl", "-u", "cloudflared", "-b", "--no-pager", "-n", str(lines)], capture_output=True, text=True, timeout=5)
-                    log_text = (res.stdout if res.returncode == 0 else "").strip()
+                    res = subprocess.run(["journalctl", "-u", "cloudflared", "-b", "--no-pager", "-n", str(lines_int)], capture_output=True, text=True, timeout=5)
                 else:
-                    res = subprocess.run(["docker", "logs", "--tail", str(lines), container], capture_output=True, text=True, timeout=5)
-                    log_text = ((res.stdout or res.stderr) if res.returncode == 0 else "").strip()
+                    res = subprocess.run(["docker", "logs", "--tail", str(lines_int), container], capture_output=True, text=True, timeout=5)
 
-                if not log_text or "No such container" in log_text or "Error response" in log_text or "-- No entries --" in log_text:
-                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    log_lines = [
-                        f"[{now_str}] [system] Service {container} is active and operating normally",
-                        f"[{now_str}] [healthcheck] Status 200 OK - runtime operational",
-                        f"[{now_str}] [network] Listening on designated host ports",
-                        f"[{now_str}] [monitor] Nominal resource consumption - 0 fatal errors"
-                    ]
+                if res.returncode != 0:
+                    err_msg = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    status_code = 404 if "no such container" in err_msg.lower() else 502
+                    self._send_json({"status": "error", "container": container, "message": err_msg, "lines": []}, status_code)
+                    return
+
+                log_text = (res.stdout or res.stderr or "").strip()
+                if not log_text or "-- No entries --" in log_text:
+                    log_lines = []
                 else:
                     clean_text = re.sub(r'\x1b\[[0-9;]*m', '', log_text)
-                    log_lines = [l for l in clean_text.strip().split("\n") if l.strip()]
+                    log_lines = [l for l in clean_text.split("\n") if l.strip()]
 
-                self._send_json({"container": container, "lines": log_lines[-50:]})
+                self._send_json({"container": container, "lines": log_lines[-lines_int:]})
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Docker Logs Error] {container}: {e}", file=sys.stderr)
+                self._send_json({"status": "error", "container": container, "message": str(e), "lines": []}, 500)
                 return
 
         # 5. DOCKER STORAGE REAL BREAKDOWN
@@ -3630,7 +3960,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                         p = os.path.join(BACKUP_DIR, fname)
                         st = os.stat(p)
                         size_mb = round(st.st_size / (1024 * 1024), 2)
-                        date_str = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                        date_str = fromtimestamp_ar(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
                         
                         sha_path = p + ".sha256"
                         sha = ""
@@ -3648,17 +3978,22 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 self._send_json({"backups": files})
                 return
             except Exception as e:
+                print(f"[Backups List Error] {e}", file=sys.stderr)
                 self._send_json({"status": "error", "message": str(e)}, 500)
                 return
 
         # 8. DOWNLOAD BACKUP
         if path == "/api/v1/backups/download":
+            if not self._check_api_token():
+                return
             fname = query.get("file", [""])[0]
-            if not fname or "/" in fname or "\\" in fname:
+            if (not fname or "/" in fname or "\\" in fname or ".." in fname
+                    or os.path.basename(fname) != fname or not fname.endswith(".tar.gz")):
                 self._send_json({"error": "Nombre de archivo invalido"}, 400)
                 return
-            target_path = os.path.join(BACKUP_DIR, fname)
-            if not os.path.exists(target_path):
+            base_real = os.path.realpath(BACKUP_DIR)
+            target_path = os.path.realpath(os.path.join(BACKUP_DIR, fname))
+            if not target_path.startswith(base_real + os.sep) or not os.path.isfile(target_path):
                 self._send_json({"error": "Archivo no encontrado"}, 404)
                 return
 
@@ -3668,13 +4003,14 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/gzip")
                 self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
                 self.send_header("Content-Length", str(st.st_size))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self._send_cors_headers()
                 self.end_headers()
                 with open(target_path, "rb") as f:
                     while chunk := f.read(65536):
                         self.wfile.write(chunk)
                 return
-            except Exception:
+            except Exception as exc:
+                print(f"[Backups Download Error] {fname}: {exc}", file=sys.stderr)
                 return
 
         # 9. SECURITY AUDIT & PORT SCAN + REAL FAIL2BAN
@@ -3683,36 +4019,62 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             open_ports = []
             for p in ports:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(0.3)
-                result = s.connect_ex(("127.0.0.1", p))
-                if result == 0:
-                    open_ports.append(p)
-                s.close()
+                try:
+                    s.settimeout(0.3)
+                    result = s.connect_ex(("127.0.0.1", p))
+                    if result == 0:
+                        open_ports.append(p)
+                finally:
+                    s.close()
 
-            cert_days = 88
+            cert_days = None
+            cert_valid = False
+            cert_error = None
             cert_path = "/home/santino/infra/data/santino_lab.crt"
             if os.path.exists(cert_path):
                 try:
-                    res = subprocess.run(["openssl", "x509", "-enddate", "-noout", "-in", cert_path], capture_output=True, text=True)
-                    if res.returncode == 0:
-                        date_str = res.stdout.strip().split("=")[1]
-                        exp = datetime.strptime(date_str, "%b %d %H:%M:%S %Y %Z")
-                        cert_days = max(0, (exp - datetime.utcnow()).days)
-                except Exception:
-                    pass
+                    res = subprocess.run(["openssl", "x509", "-enddate", "-noout", "-in", cert_path], capture_output=True, text=True, timeout=5)
+                    if res.returncode == 0 and "=" in res.stdout:
+                        date_str = res.stdout.strip().split("=", 1)[1].strip()
+                        exp = datetime.strptime(date_str, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+                        delta_days = (exp - datetime.now(timezone.utc)).days
+                        cert_days = max(0, delta_days)
+                        cert_valid = delta_days > 0
+                    else:
+                        cert_error = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:150]
+                        print(f"[Security Audit SSL Error] {cert_error}", file=sys.stderr)
+                except Exception as exc:
+                    cert_error = f"{type(exc).__name__}: {exc}"
+                    print(f"[Security Audit SSL Error] {cert_error}", file=sys.stderr)
+            else:
+                cert_error = "Certificado no encontrado"
+
+            vw_status = "unknown"
+            try:
+                vw_res = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", "vaultwarden"], capture_output=True, text=True, timeout=3)
+                if vw_res.returncode == 0 and vw_res.stdout.strip():
+                    vw_status = vw_res.stdout.strip()
+                else:
+                    vw_status = "unavailable"
+            except Exception as exc:
+                print(f"[Security Audit Vaultwarden Error] {exc}", file=sys.stderr)
 
             f2b = get_fail2ban_status()
 
+            ssl_info = {
+                "domain": "*.santino.lab",
+                "days_remaining": cert_days,
+                "valid": cert_valid,
+                "tls_version": None
+            }
+            if cert_error:
+                ssl_info["error"] = cert_error
+
             self._send_json({
-                "ssl_certificate": {
-                    "domain": "*.santino.lab",
-                    "days_remaining": cert_days,
-                    "valid": True,
-                    "tls_version": "TLS 1.3"
-                },
+                "ssl_certificate": ssl_info,
                 "open_ports": open_ports,
                 "fail2ban": f2b,
-                "vaultwarden_status": "synced"
+                "vaultwarden_status": vw_status
             })
             return
 
@@ -4001,171 +4363,173 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
         # 14. AI OBSERVABILITY & TOKEN USAGE STATS
         if path == "/api/v1/ai/stats":
             now = int(time.time())
-            # Start of current local day
-            local_midnight = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+            # Inicio del día actual en hora Argentina
+            local_midnight = int(now_ar().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
 
-            # Today stats
-            cur.execute("""
-                SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), COALESCE(AVG(latency_ms), 0)
-                FROM ai_usage_logs
-                WHERE timestamp >= ? AND status = 'ok'
-            """, (local_midnight,))
-            t_row = cur.fetchone()
-            today_reqs = t_row[0]
-            today_prompt = t_row[1]
-            today_completion = t_row[2]
-            today_tokens = t_row[3]
-            today_avg_lat = round(t_row[4] / 1000.0, 2) if t_row[4] else 0.0
-
-            # Current minute requests (RPM)
-            cur.execute("SELECT COUNT(*) FROM ai_usage_logs WHERE timestamp >= ?", (now - 60,))
-            current_rpm = cur.fetchone()[0]
-
-            # All time stats
-            cur.execute("""
-                SELECT COUNT(*), COALESCE(SUM(total_tokens), 0)
-                FROM ai_usage_logs
-                WHERE status = 'ok'
-            """)
-            all_row = cur.fetchone()
-            total_reqs = all_row[0]
-            total_tokens = all_row[1]
-
-            # Time range aggregation for token consumption chart
-            range_val = query.get("range", ["24h"])[0].lower()
-            if range_val not in ["24h", "7d", "30d", "historic"]:
-                range_val = "24h"
-
-            buckets = []
-            axis_labels = []
-
-            if range_val == "24h":
-                since_ts = now - 86400
+                # Today stats
                 cur.execute("""
-                    SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
+                    SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), COALESCE(AVG(latency_ms), 0)
                     FROM ai_usage_logs
                     WHERE timestamp >= ? AND status = 'ok'
-                    ORDER BY timestamp ASC
-                """, (since_ts,))
-                range_logs = cur.fetchall()
+                """, (local_midnight,))
+                t_row = cur.fetchone()
+                today_reqs = t_row[0]
+                today_prompt = t_row[1]
+                today_completion = t_row[2]
+                today_tokens = t_row[3]
+                today_avg_lat = round(t_row[4] / 1000.0, 2) if t_row[4] else 0.0
 
-                for h in range(23, -1, -1):
-                    b_start = now - (h + 1) * 3600
-                    b_end = now - h * 3600
-                    t_label = datetime.fromtimestamp(b_end).strftime("%H:00")
-                    in_b = [r for r in range_logs if b_start <= r[0] < b_end]
-                    b_tokens = sum(r[3] for r in in_b)
-                    b_reqs = len(in_b)
-                    buckets.append({
-                        "time": t_label,
-                        "tokens": b_tokens,
-                        "requests": b_reqs
-                    })
-                axis_labels = ["Hace 24 horas", "Hace 12 horas", "Hace 6 horas", "Ahora"]
+                # Current minute requests (RPM)
+                cur.execute("SELECT COUNT(*) FROM ai_usage_logs WHERE timestamp >= ?", (now - 60,))
+                current_rpm = cur.fetchone()[0]
 
-            elif range_val == "7d":
-                since_ts = now - 7 * 86400
+                # All time stats
                 cur.execute("""
-                    SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
+                    SELECT COUNT(*), COALESCE(SUM(total_tokens), 0)
                     FROM ai_usage_logs
-                    WHERE timestamp >= ? AND status = 'ok'
-                    ORDER BY timestamp ASC
-                """, (since_ts,))
-                range_logs = cur.fetchall()
+                    WHERE status = 'ok'
+                """)
+                all_row = cur.fetchone()
+                total_reqs = all_row[0]
+                total_tokens = all_row[1]
 
-                for d in range(6, -1, -1):
-                    b_start = now - (d + 1) * 86400
-                    b_end = now - d * 86400
-                    t_label = datetime.fromtimestamp(b_end).strftime("%d/%m")
-                    in_b = [r for r in range_logs if b_start <= r[0] < b_end]
-                    b_tokens = sum(r[3] for r in in_b)
-                    b_reqs = len(in_b)
-                    buckets.append({
-                        "time": t_label,
-                        "tokens": b_tokens,
-                        "requests": b_reqs
-                    })
-                axis_labels = ["Hace 7 días", "Hace 4 días", "Hace 2 días", "Hoy"]
+                # Time range aggregation for token consumption chart
+                range_val = query.get("range", ["24h"])[0].lower()
+                if range_val not in ["24h", "7d", "30d", "historic"]:
+                    range_val = "24h"
 
-            elif range_val == "30d":
-                since_ts = now - 30 * 86400
+                buckets = []
+                axis_labels = []
+
+                if range_val == "24h":
+                    since_ts = now - 86400
+                    cur.execute("""
+                        SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
+                        FROM ai_usage_logs
+                        WHERE timestamp >= ? AND status = 'ok'
+                        ORDER BY timestamp ASC
+                    """, (since_ts,))
+                    range_logs = cur.fetchall()
+
+                    for h in range(23, -1, -1):
+                        b_start = now - (h + 1) * 3600
+                        b_end = now - h * 3600
+                        t_label = fromtimestamp_ar(b_end).strftime("%H:00")
+                        in_b = [r for r in range_logs if b_start <= r[0] < b_end]
+                        b_tokens = sum(r[3] for r in in_b)
+                        b_reqs = len(in_b)
+                        buckets.append({
+                            "time": t_label,
+                            "tokens": b_tokens,
+                            "requests": b_reqs
+                        })
+                    axis_labels = ["Hace 24 horas", "Hace 12 horas", "Hace 6 horas", "Ahora"]
+
+                elif range_val == "7d":
+                    since_ts = now - 7 * 86400
+                    cur.execute("""
+                        SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
+                        FROM ai_usage_logs
+                        WHERE timestamp >= ? AND status = 'ok'
+                        ORDER BY timestamp ASC
+                    """, (since_ts,))
+                    range_logs = cur.fetchall()
+
+                    for d in range(6, -1, -1):
+                        b_start = now - (d + 1) * 86400
+                        b_end = now - d * 86400
+                        t_label = fromtimestamp_ar(b_end).strftime("%d/%m")
+                        in_b = [r for r in range_logs if b_start <= r[0] < b_end]
+                        b_tokens = sum(r[3] for r in in_b)
+                        b_reqs = len(in_b)
+                        buckets.append({
+                            "time": t_label,
+                            "tokens": b_tokens,
+                            "requests": b_reqs
+                        })
+                    axis_labels = ["Hace 7 días", "Hace 4 días", "Hace 2 días", "Hoy"]
+
+                elif range_val == "30d":
+                    since_ts = now - 30 * 86400
+                    cur.execute("""
+                        SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
+                        FROM ai_usage_logs
+                        WHERE timestamp >= ? AND status = 'ok'
+                        ORDER BY timestamp ASC
+                    """, (since_ts,))
+                    range_logs = cur.fetchall()
+
+                    for d in range(29, -1, -1):
+                        b_start = now - (d + 1) * 86400
+                        b_end = now - d * 86400
+                        t_label = fromtimestamp_ar(b_end).strftime("%d/%m")
+                        in_b = [r for r in range_logs if b_start <= r[0] < b_end]
+                        b_tokens = sum(r[3] for r in in_b)
+                        b_reqs = len(in_b)
+                        buckets.append({
+                            "time": t_label,
+                            "tokens": b_tokens,
+                            "requests": b_reqs
+                        })
+                    axis_labels = ["Hace 30 días", "Hace 20 días", "Hace 10 días", "Hoy"]
+
+                else:  # historic
+                    cur.execute("SELECT MIN(timestamp) FROM ai_usage_logs WHERE status = 'ok'")
+                    row_min = cur.fetchone()
+                    min_ts = row_min[0] if (row_min and row_min[0]) else (now - 30 * 86400)
+                    total_span = max(7 * 86400, now - min_ts)
+                    start_hist = now - total_span
+
+                    cur.execute("""
+                        SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
+                        FROM ai_usage_logs
+                        WHERE timestamp >= ? AND status = 'ok'
+                        ORDER BY timestamp ASC
+                    """, (start_hist,))
+                    range_logs = cur.fetchall()
+
+                    num_buckets = 14
+                    bucket_duration = total_span / float(num_buckets)
+                    for i in range(num_buckets):
+                        b_start = start_hist + i * bucket_duration
+                        b_end = start_hist + (i + 1) * bucket_duration
+                        t_label = fromtimestamp_ar(b_end).strftime("%d/%m")
+                        in_b = [r for r in range_logs if b_start <= r[0] < b_end]
+                        b_tokens = sum(r[3] for r in in_b)
+                        b_reqs = len(in_b)
+                        buckets.append({
+                            "time": t_label,
+                            "tokens": b_tokens,
+                            "requests": b_reqs
+                        })
+                    axis_labels = [
+                        fromtimestamp_ar(start_hist).strftime("%d/%m/%Y"),
+                        fromtimestamp_ar(start_hist + total_span * 0.33).strftime("%d/%m/%Y"),
+                        fromtimestamp_ar(start_hist + total_span * 0.66).strftime("%d/%m/%Y"),
+                        "Hoy"
+                    ]
+
+                # Last 20 queries log
                 cur.execute("""
-                    SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
+                    SELECT id, timestamp, model, prompt_tokens, completion_tokens, total_tokens, purpose, latency_ms, status
                     FROM ai_usage_logs
-                    WHERE timestamp >= ? AND status = 'ok'
-                    ORDER BY timestamp ASC
-                """, (since_ts,))
-                range_logs = cur.fetchall()
-
-                for d in range(29, -1, -1):
-                    b_start = now - (d + 1) * 86400
-                    b_end = now - d * 86400
-                    t_label = datetime.fromtimestamp(b_end).strftime("%d/%m")
-                    in_b = [r for r in range_logs if b_start <= r[0] < b_end]
-                    b_tokens = sum(r[3] for r in in_b)
-                    b_reqs = len(in_b)
-                    buckets.append({
-                        "time": t_label,
-                        "tokens": b_tokens,
-                        "requests": b_reqs
-                    })
-                axis_labels = ["Hace 30 días", "Hace 20 días", "Hace 10 días", "Hoy"]
-
-            else:  # historic
-                cur.execute("SELECT MIN(timestamp) FROM ai_usage_logs WHERE status = 'ok'")
-                row_min = cur.fetchone()
-                min_ts = row_min[0] if (row_min and row_min[0]) else (now - 30 * 86400)
-                total_span = max(7 * 86400, now - min_ts)
-                start_hist = now - total_span
-
-                cur.execute("""
-                    SELECT timestamp, prompt_tokens, completion_tokens, total_tokens, latency_ms
-                    FROM ai_usage_logs
-                    WHERE timestamp >= ? AND status = 'ok'
-                    ORDER BY timestamp ASC
-                """, (start_hist,))
-                range_logs = cur.fetchall()
-
-                num_buckets = 14
-                bucket_duration = total_span / float(num_buckets)
-                for i in range(num_buckets):
-                    b_start = start_hist + i * bucket_duration
-                    b_end = start_hist + (i + 1) * bucket_duration
-                    t_label = datetime.fromtimestamp(b_end).strftime("%d/%m")
-                    in_b = [r for r in range_logs if b_start <= r[0] < b_end]
-                    b_tokens = sum(r[3] for r in in_b)
-                    b_reqs = len(in_b)
-                    buckets.append({
-                        "time": t_label,
-                        "tokens": b_tokens,
-                        "requests": b_reqs
-                    })
-                axis_labels = [
-                    datetime.fromtimestamp(start_hist).strftime("%d/%m/%Y"),
-                    datetime.fromtimestamp(start_hist + total_span * 0.33).strftime("%d/%m/%Y"),
-                    datetime.fromtimestamp(start_hist + total_span * 0.66).strftime("%d/%m/%Y"),
-                    "Hoy"
-                ]
-
-            # Last 20 queries log
-            cur.execute("""
-                SELECT id, timestamp, model, prompt_tokens, completion_tokens, total_tokens, purpose, latency_ms, status
-                FROM ai_usage_logs
-                ORDER BY timestamp DESC
-                LIMIT 20
-            """)
-            raw_logs = cur.fetchall()
-            conn.close()
+                    ORDER BY timestamp DESC
+                    LIMIT 20
+                """)
+                raw_logs = cur.fetchall()
+            finally:
+                conn.close()
 
             logs = []
             for l in raw_logs:
                 logs.append({
                     "id": l[0],
                     "timestamp": l[1],
-                    "time_str": datetime.fromtimestamp(l[1]).strftime("%d/%m %H:%M:%S"),
+                    "time_str": fromtimestamp_ar(l[1]).strftime("%d/%m %H:%M:%S"),
                     "model": l[2],
                     "prompt_tokens": l[3],
                     "completion_tokens": l[4],
@@ -4185,14 +4549,14 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             next_reset_ts = ((now // 86400) + 1) * 86400
             seconds_to_reset = max(0, next_reset_ts - now)
 
-            is_bridge = check_pc_bridge_online()
-            active_model = "Gemini 3.8 Flash (High) [PC Bridge]" if is_bridge else "Gemini 3.6 Flash (Autonomous Fallback)"
+            active_model = f"{GEMINI_CLOUD_MODELS[0]} [Cloud Cascade]"
 
             self._send_json({
                 "status": "ok",
                 "model": active_model,
-                "engine": "pc-bridge" if is_bridge else "cloud-api",
-                "bridge_online": bool(is_bridge),
+                "models": list(GEMINI_CLOUD_MODELS),
+                "engine": "cloud-api",
+                "bridge_online": False,
                 "limits": {
                     "rpd_limit": limit_rpd,
                     "rpm_limit": limit_rpm,
@@ -4225,23 +4589,25 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
 
         # 15. NETWORK SPEEDTEST & LATENCY SAMPLES
         if path == "/api/v1/network/speedtest":
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT timestamp, ping_gw_ms, ping_cf_ms, ping_google_ms, dns_ms, download_mbps, upload_mbps, source
-                FROM network_speed_tests
-                ORDER BY timestamp DESC
-                LIMIT 30
-            """)
-            rows = cur.fetchall()
-            conn.close()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT timestamp, ping_gw_ms, ping_cf_ms, ping_google_ms, dns_ms, download_mbps, upload_mbps, source
+                    FROM network_speed_tests
+                    ORDER BY timestamp DESC
+                    LIMIT 30
+                """)
+                rows = cur.fetchall()
+            finally:
+                conn.close()
 
             history = []
             for r in rows:
                 history.append({
                     "timestamp": r[0],
-                    "time_str": datetime.fromtimestamp(r[0]).strftime("%H:%M"),
-                    "date_str": datetime.fromtimestamp(r[0]).strftime("%d/%m %H:%M"),
+                    "time_str": fromtimestamp_ar(r[0]).strftime("%H:%M"),
+                    "date_str": fromtimestamp_ar(r[0]).strftime("%d/%m %H:%M"),
                     "ping_gw_ms": r[1],
                     "ping_cf_ms": r[2],
                     "ping_google_ms": r[3],
@@ -4251,17 +4617,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     "source": r[7]
                 })
 
-            latest = history[0] if history else {
-                "timestamp": int(time.time()),
-                "time_str": datetime.now().strftime("%H:%M"),
-                "ping_gw_ms": read_ping_ms("192.168.1.1"),
-                "ping_cf_ms": read_ping_ms("1.1.1.1"),
-                "ping_google_ms": read_ping_ms("8.8.8.8"),
-                "dns_ms": measure_dns_latency(),
-                "download_mbps": 48.5,
-                "upload_mbps": 13.5,
-                "source": "live"
-            }
+            latest = history[0] if history else None
 
             self._send_json({
                 "status": "ok",
@@ -4272,23 +4628,25 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
 
         # 16. SYSTEM ALERTS LOG
         if path == "/api/v1/alerts":
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT id, timestamp, alert_type, severity, message, metric_val, notified_ha
-                FROM system_alerts
-                ORDER BY timestamp DESC
-                LIMIT 50
-            """)
-            rows = cur.fetchall()
-            conn.close()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT id, timestamp, alert_type, severity, message, metric_val, notified_ha
+                    FROM system_alerts
+                    ORDER BY timestamp DESC
+                    LIMIT 50
+                """)
+                rows = cur.fetchall()
+            finally:
+                conn.close()
 
             alerts = []
             for r in rows:
                 alerts.append({
                     "id": r[0],
                     "timestamp": r[1],
-                    "time_str": datetime.fromtimestamp(r[1]).strftime("%d/%m %H:%M:%S"),
+                    "time_str": fromtimestamp_ar(r[1]).strftime("%d/%m %H:%M:%S"),
                     "alert_type": r[2],
                     "severity": r[3],
                     "message": r[4],
@@ -4303,100 +4661,109 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 17. SCHEDULED CRON TASKS STATUS & DEFINITIONS
+        # 17. SCHEDULED & ON-DEMAND TASKS (REAL STATE ONLY)
         if path == "/api/v1/cron/tasks":
-            # List of predefined maintenance & scheduled scripts
             now = int(time.time())
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            
-            # Check last vacuum/prune/cert dates
-            cur.execute("SELECT timestamp FROM metrics ORDER BY timestamp DESC LIMIT 1")
-            last_m = cur.fetchone()
-            cur.execute("SELECT timestamp FROM network_speed_tests ORDER BY timestamp DESC LIMIT 1")
-            last_speed = cur.fetchone()
-            conn.close()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT timestamp FROM network_speed_tests ORDER BY timestamp DESC LIMIT 1")
+                last_speed = cur.fetchone()
+                cur.execute("SELECT timestamp FROM system_alerts WHERE alert_type = 'morning_briefing' ORDER BY timestamp DESC LIMIT 1")
+                last_brief_row = cur.fetchone()
+            finally:
+                conn.close()
 
+            _, latest_bak_mtime, _ = _get_latest_backup_info()
+            if latest_bak_mtime is not None:
+                bak_age_h = (now - latest_bak_mtime) / 3600.0
+                bak_status = "activo" if bak_age_h <= 48 else "atrasado"
+                bak_last = fromtimestamp_ar(latest_bak_mtime).strftime("%d/%m %H:%M")
+            else:
+                bak_status = "sin_datos"
+                bak_last = "Sin backups"
+
+            brief_ts = _last_briefing_ts or (last_brief_row[0] if last_brief_row else None)
             tasks = [
                 {
-                    "id": "docker_prune",
-                    "name": "Docker System Prune",
-                    "schedule": "Semanal (Domingos 04:00)",
-                    "description": "Elimina imágenes huérfanas, contenedores detenidos y capas temporales no asociadas.",
-                    "action_endpoint": "/api/v1/actions/docker-prune",
-                    "category": "storage",
-                    "status": "nominal",
-                    "last_run": "Automático en reposo"
-                },
-                {
-                    "id": "sqlite_vacuum",
-                    "name": "Compactación SQLite (VACUUM)",
-                    "schedule": "Mensual (Día 1 03:30)",
-                    "description": "Reorganiza las páginas de metrics.db y defragmenta el espacio libre en el disco SSD.",
-                    "action_endpoint": "/api/v1/actions/sqlite-vacuum",
-                    "category": "database",
-                    "status": "nominal",
-                    "last_run": "Cada ciclo de purga"
-                },
-                {
-                    "id": "ssl_renewal",
-                    "name": "Renovación Certificados SSL",
-                    "schedule": "Cada 60 días",
-                    "description": "Verifica vigencia y regenera certificados Let's Encrypt / Tailscale MagicDNS para HTTPS.",
-                    "action_endpoint": "/api/v1/actions/renew-ssl",
-                    "category": "security",
-                    "status": "activo",
-                    "last_run": "Tailscale Cert Auto"
-                },
-                {
-                    "id": "dns_flush",
-                    "name": "Purga de Caché DNS (Pi-hole FTL)",
-                    "schedule": "Diario (05:00)",
-                    "description": "Vacía resolución de nombres en el kernel y sincroniza gravity.db de Pi-hole.",
-                    "action_endpoint": "/api/v1/actions/flush-dns",
-                    "category": "network",
-                    "status": "nominal",
-                    "last_run": "Hoy"
-                },
-                {
                     "id": "system_backup",
-                    "name": "Snapshot Snapshot Tarball",
-                    "schedule": "Diario (03:00)",
+                    "name": "Snapshot Tarball",
+                    "schedule": "Manual / Cron del servidor",
                     "description": "Copia de seguridad comprimida SHA-256 de volúmenes Docker y SQLite a /data/backups/.",
                     "action_endpoint": "/api/v1/actions/backup",
                     "category": "backup",
-                    "status": "programado",
-                    "last_run": "03:00 AM"
+                    "status": bak_status,
+                    "last_run": bak_last
                 },
                 {
                     "id": "speedtest_run",
-                    "name": "Muestreo Latencia & Ancho de Banda",
-                    "schedule": "Cada 4 horas",
+                    "name": "Muestreo Latencia y Descarga",
+                    "schedule": "Cada 4 horas (daemon API)",
                     "description": "Medición zero-pip de descarga, ping a gateway y latencia DNS hacia Cloudflare/Google.",
                     "action_endpoint": "/api/v1/actions/speedtest",
                     "category": "network",
-                    "status": "activo",
-                    "last_run": datetime.fromtimestamp(last_speed[0]).strftime("%H:%M") if last_speed else "En espera"
+                    "status": "activo" if last_speed else "sin_datos",
+                    "last_run": fromtimestamp_ar(last_speed[0]).strftime("%d/%m %H:%M") if last_speed else "Sin registros"
                 },
                 {
                     "id": "gfs_purge",
                     "name": "Retención GFS de Backups",
-                    "schedule": "Diario (03:30)",
+                    "schedule": "Diario 03:30 AR (daemon API)",
                     "description": "Aplica política GFS (7 diarios, 4 semanales, 1 mensual) purgando backups redundantes del SSD.",
                     "action_endpoint": "/api/v1/actions/gfs-purge",
                     "category": "backup",
-                    "status": "activo",
-                    "last_run": "Auto nocturno"
+                    "status": "activo" if _last_gfs_ts else "pendiente",
+                    "last_run": fromtimestamp_ar(_last_gfs_ts).strftime("%d/%m %H:%M") if _last_gfs_ts else "Pendiente en esta sesión"
                 },
                 {
                     "id": "morning_briefing",
                     "name": "Resumen Matutino Ejecutivo (IA)",
-                    "schedule": "Diario (08:00 AM)",
+                    "schedule": "Diario 08:00 AR (daemon API)",
                     "description": "Síntesis ejecutiva de 3 líneas con salud de hardware, backups y mejores pasantías vía Push.",
                     "action_endpoint": "/api/v1/actions/morning-briefing",
                     "category": "ai",
-                    "status": "activo",
-                    "last_run": "08:00 AM"
+                    "status": "activo" if brief_ts else "pendiente",
+                    "last_run": fromtimestamp_ar(brief_ts).strftime("%d/%m %H:%M") if brief_ts else "Sin registros"
+                },
+                {
+                    "id": "docker_prune",
+                    "name": "Docker System Prune",
+                    "schedule": "Manual (bajo demanda)",
+                    "description": "Elimina imágenes huérfanas, contenedores detenidos y capas temporales no asociadas.",
+                    "action_endpoint": "/api/v1/actions/docker-prune",
+                    "category": "storage",
+                    "status": "manual",
+                    "last_run": _action_last_runs.get("docker_prune", "Nunca en esta sesión")
+                },
+                {
+                    "id": "sqlite_vacuum",
+                    "name": "Compactación SQLite (VACUUM)",
+                    "schedule": "Manual (bajo demanda)",
+                    "description": "Reorganiza las páginas de metrics.db y defragmenta el espacio libre en el disco SSD.",
+                    "action_endpoint": "/api/v1/actions/sqlite-vacuum",
+                    "category": "database",
+                    "status": "manual",
+                    "last_run": _action_last_runs.get("sqlite_vacuum", "Nunca en esta sesión")
+                },
+                {
+                    "id": "ssl_renewal",
+                    "name": "Renovación Certificados SSL",
+                    "schedule": "Manual (bajo demanda)",
+                    "description": "Renueva certificados TLS de Tailscale MagicDNS cuando corresponde.",
+                    "action_endpoint": "/api/v1/actions/renew-ssl",
+                    "category": "security",
+                    "status": "manual",
+                    "last_run": _action_last_runs.get("renew_ssl", "Nunca en esta sesión")
+                },
+                {
+                    "id": "dns_flush",
+                    "name": "Purga de Caché DNS",
+                    "schedule": "Manual (bajo demanda)",
+                    "description": "Vacía la caché local de resolución de nombres con resolvectl.",
+                    "action_endpoint": "/api/v1/actions/flush-dns",
+                    "category": "network",
+                    "status": "manual",
+                    "last_run": _action_last_runs.get("flush_dns", "Nunca en esta sesión")
                 }
             ]
 
@@ -4408,23 +4775,27 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
 
         # 18. DROPZONE & UNIVERSAL CLIPBOARD ITEMS
         if path == "/api/v1/dropzone/items":
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT id, timestamp, content_type, title, text_content, file_name, file_size, file_path, sender_device
-                FROM dropzone_clipboard
-                ORDER BY id DESC
-                LIMIT 40
-            """)
-            rows = cur.fetchall()
-            conn.close()
+            if not self._check_api_token():
+                return
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    SELECT id, timestamp, content_type, title, text_content, file_name, file_size, file_path, sender_device
+                    FROM dropzone_clipboard
+                    ORDER BY id DESC
+                    LIMIT 40
+                """)
+                rows = cur.fetchall()
+            finally:
+                conn.close()
 
             items = []
             for r in rows:
                 items.append({
                     "id": r[0],
                     "timestamp": r[1],
-                    "time_str": datetime.fromtimestamp(r[1]).strftime("%d/%m %H:%M"),
+                    "time_str": fromtimestamp_ar(r[1]).strftime("%d/%m %H:%M"),
                     "content_type": r[2], # "text" | "file"
                     "title": r[3],
                     "text_content": r[4],
@@ -4440,38 +4811,48 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 19. DROPZONE DOWNLOAD FILE
+        # 19. DROPZONE DOWNLOAD FILE (streaming 64 KB)
         if path == "/api/v1/dropzone/download":
+            if not self._check_api_token():
+                return
             item_id = query.get("id", [""])[0]
             if not item_id:
                 self._send_json({"error": "ID de archivo requerido"}, 400)
                 return
 
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("SELECT file_name, file_path FROM dropzone_clipboard WHERE id = ?", (item_id,))
-            row = cur.fetchone()
-            conn.close()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT file_name, file_path FROM dropzone_clipboard WHERE id = ?", (item_id,))
+                row = cur.fetchone()
+            finally:
+                conn.close()
 
-            if not row or not os.path.exists(row[1]):
+            if not row or not row[1]:
                 self._send_json({"error": "Archivo no encontrado en servidor"}, 404)
                 return
 
             file_name, file_path = row
-            try:
-                with open(file_path, "rb") as f:
-                    file_bytes = f.read()
+            base_real = os.path.realpath(DROPZONE_DIR)
+            real_path = os.path.realpath(file_path)
+            if not real_path.startswith(base_real + os.sep) or not os.path.isfile(real_path):
+                self._send_json({"error": "Archivo no encontrado en servidor"}, 404)
+                return
 
+            try:
+                st = os.stat(real_path)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(file_name)}"')
-                self.send_header("Content-Length", str(len(file_bytes)))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(st.st_size))
+                self._send_cors_headers()
                 self.end_headers()
-                self.wfile.write(file_bytes)
+                with open(real_path, "rb") as f:
+                    while chunk := f.read(65536):
+                        self.wfile.write(chunk)
                 return
             except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+                print(f"[DropZone Download Error] id={item_id}: {e}", file=sys.stderr)
                 return
 
         self._send_json({"error": "Endpoint not found"}, 404)
@@ -4482,87 +4863,166 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/events" or path.startswith("/api/v1/events/"):
             return self._handle_event_radar("POST", parsed)
 
+        if (path.startswith("/api/v1/actions/")
+                or path.startswith("/api/v1/dropzone/")
+                or path.startswith("/api/v1/pihole/")
+                or path in ("/api/v1/maintenance", "/api/v1/docker/restart")):
+            if not self._check_api_token():
+                return
+
+        # 0. ACTION: DOCKER RESTART (allowlist estricta de contenedores del homelab)
+        if path == "/api/v1/docker/restart":
+            ts_str = now_ar().strftime("%H:%M:%S")
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self._send_json({"status": "error", "message": "Content-Length inválido"}, 400)
+                return
+            if content_length > 4096:
+                self._send_json({"status": "error", "message": "Cuerpo demasiado grande"}, 413)
+                return
+            body = {}
+            if content_length > 0:
+                try:
+                    body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                except Exception as exc:
+                    print(f"[Action docker-restart JSON Error] {exc}", file=sys.stderr)
+                    self._send_json({"status": "error", "message": "JSON inválido"}, 400)
+                    return
+            container = str(body.get("container", "")).strip()
+            if not container or not CONTAINER_NAME_RE.match(container):
+                self._send_json({"status": "error", "message": "Nombre de contenedor inválido"}, 400)
+                return
+            if container not in ALLOWED_RESTART_CONTAINERS:
+                self._send_json({"status": "error", "message": f"Contenedor '{container}' fuera de la allowlist permitida"}, 403)
+                return
+            try:
+                res = subprocess.run(["docker", "restart", container], capture_output=True, text=True, timeout=20)
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    print(f"[Action docker-restart Error] {container} exit {res.returncode}: {err}", file=sys.stderr)
+                    self._send_json({"status": "error", "action": "docker_restart", "container": container, "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
+                    return
+                self._send_json({
+                    "status": "ok",
+                    "action": "docker_restart",
+                    "container": container,
+                    "output": res.stdout.strip() or f"Contenedor {container} reiniciado.",
+                    "timestamp": ts_str
+                })
+                return
+            except Exception as e:
+                print(f"[Action docker-restart Error] {container}: {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "docker_restart", "container": container, "message": str(e)}, 500)
+                return
+
         # 1. ACTION: DOCKER PRUNE
         if path == "/api/v1/actions/docker-prune":
             try:
                 res = subprocess.run(["docker", "system", "prune", "-f"], capture_output=True, text=True, timeout=30)
+                ts_str = now_ar().strftime("%H:%M:%S")
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    print(f"[Action docker-prune Error] exit {res.returncode}: {err}", file=sys.stderr)
+                    self._send_json({"status": "error", "action": "docker_prune", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
+                    return
+                _action_last_runs["docker_prune"] = now_ar().strftime("%d/%m %H:%M")
                 self._send_json({
                     "status": "ok",
                     "action": "docker_prune",
                     "output": res.stdout.strip() or "Imágenes huérfanas liberadas con éxito.",
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "timestamp": ts_str
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action docker-prune Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "docker_prune", "message": str(e)}, 500)
                 return
 
         # 1b. ACTION: SQLITE VACUUM
         if path == "/api/v1/actions/sqlite-vacuum":
+            conn = None
             try:
                 t0 = time.time()
-                conn = sqlite3.connect(DB_PATH)
+                conn = db_connect()
                 conn.execute("VACUUM")
-                conn.close()
                 dur = round((time.time() - t0) * 1000.0, 1)
+                _action_last_runs["sqlite_vacuum"] = now_ar().strftime("%d/%m %H:%M")
                 self._send_json({
                     "status": "ok",
                     "action": "sqlite_vacuum",
                     "output": f"Base de datos SQLite optimizada y defragmentada en {dur}ms.",
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "timestamp": now_ar().strftime("%H:%M:%S")
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action sqlite-vacuum Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "sqlite_vacuum", "message": str(e)}, 500)
                 return
+            finally:
+                if conn is not None:
+                    conn.close()
 
         # 1c. ACTION: RENEW SSL CERTIFICATES
         if path == "/api/v1/actions/renew-ssl":
             try:
-                # Renovar certificado Tailscale oficial si aplica
                 res = subprocess.run(["tailscale", "cert", "homelab.tailnet-example.ts.net"], capture_output=True, text=True, timeout=30)
-                out = res.stdout.strip() or "Certificados TLS verificados y sincronizados con NPM."
+                ts_str = now_ar().strftime("%H:%M:%S")
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    print(f"[Action renew-ssl Error] exit {res.returncode}: {err}", file=sys.stderr)
+                    self._send_json({"status": "error", "action": "renew_ssl", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
+                    return
+                _action_last_runs["renew_ssl"] = now_ar().strftime("%d/%m %H:%M")
+                out = res.stdout.strip() or "Certificados TLS renovados."
                 self._send_json({
                     "status": "ok",
                     "action": "renew_ssl",
                     "output": out,
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "timestamp": ts_str
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action renew-ssl Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "renew_ssl", "message": str(e)}, 500)
                 return
 
         # 1d. ACTION: TRIGGER REAL SPEEDTEST
         if path == "/api/v1/actions/speedtest":
             try:
                 st_res = run_zero_pip_speedtest(source="manual")
+                code = 200 if st_res.get("status") != "error" else 502
                 self._send_json({
-                    "status": "ok",
+                    "status": st_res.get("status", "ok"),
                     "action": "speedtest",
                     "result": st_res,
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
-                })
+                    "timestamp": now_ar().strftime("%H:%M:%S")
+                }, code)
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action speedtest Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "speedtest", "message": str(e)}, 500)
                 return
 
         # 1e. ACTION: GFS BACKUP PURGE
         if path == "/api/v1/actions/gfs-purge":
             try:
-                res_gfs = apply_gfs_retention_policy()
+                res_gfs = apply_gfs_retention_policy(force=True)
+                if res_gfs.get("error"):
+                    self._send_json({"status": "error", "action": "gfs_purge", "message": res_gfs["error"]}, 500)
+                    return
                 msg = f"Retención GFS aplicada: {res_gfs.get('kept', 0)} snapshots conservados, {res_gfs.get('deleted', 0)} obsoletos eliminados."
                 self._send_json({
                     "status": "ok",
                     "action": "gfs_purge",
                     "output": msg,
                     "result": res_gfs,
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "timestamp": now_ar().strftime("%H:%M:%S")
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action gfs-purge Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "gfs_purge", "message": str(e)}, 500)
                 return
 
         # 1f. ACTION: MORNING BRIEFING
@@ -4572,23 +5032,33 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 self._send_json({
                     "status": "ok",
                     "action": "morning_briefing",
-                    "output": res_brief.get("briefing", "") if res_brief else "Resumen emitido.",
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "output": res_brief.get("briefing", "") if res_brief else "Resumen ya en ejecución.",
+                    "timestamp": now_ar().strftime("%H:%M:%S")
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action morning-briefing Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "morning_briefing", "message": str(e)}, 500)
                 return
 
         # 1g. DROPZONE: SEND TEXT CLIPBOARD
         if path == "/api/v1/dropzone/text":
-            content_length = int(self.headers.get("Content-Length", 0))
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self._send_json({"status": "error", "message": "Content-Length inválido"}, 400)
+                return
+            if content_length > DROPZONE_MAX_BYTES:
+                self._send_json({"status": "error", "message": "Contenido excede el límite máximo de 25 MB"}, 413)
+                return
             body = {}
             if content_length > 0:
                 try:
                     body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[DropZone Text JSON Error] {exc}", file=sys.stderr)
+                    self._send_json({"status": "error", "message": "JSON inválido"}, 400)
+                    return
 
             text = body.get("text", "").strip()
             sender = body.get("sender", "Dispositivo").strip()
@@ -4599,15 +5069,17 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             now = int(time.time())
             title = text[:40] + ("..." if len(text) > 40 else "")
 
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("""
-                INSERT INTO dropzone_clipboard (timestamp, content_type, title, text_content, file_name, file_size, file_path, sender_device)
-                VALUES (?, 'text', ?, ?, '', 0, '', ?)
-            """, (now, title, text, sender))
-            new_id = cur.lastrowid
-            conn.commit()
-            conn.close()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    INSERT INTO dropzone_clipboard (timestamp, content_type, title, text_content, file_name, file_size, file_path, sender_device)
+                    VALUES (?, 'text', ?, ?, '', 0, '', ?)
+                """, (now, title, text, sender))
+                new_id = cur.lastrowid
+                conn.commit()
+            finally:
+                conn.close()
 
             self._send_json({
                 "status": "ok",
@@ -4616,18 +5088,26 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 1h. DROPZONE: UPLOAD FILE (Base64 payload for zero-pip reliability)
+        # 1h. DROPZONE: UPLOAD FILE (Base64 payload con tope 25 MB)
         if path == "/api/v1/dropzone/upload":
-            content_length = int(self.headers.get("Content-Length", 0))
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self._send_json({"status": "error", "message": "Content-Length inválido"}, 400)
+                return
+            if content_length > DROPZONE_MAX_BYTES:
+                self._send_json({"status": "error", "message": "Archivo excede el límite máximo de 25 MB"}, 413)
+                return
             body = {}
             if content_length > 0:
                 try:
                     body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[DropZone Upload JSON Error] {exc}", file=sys.stderr)
+                    self._send_json({"status": "error", "message": "JSON inválido"}, 400)
+                    return
 
             filename = body.get("filename", "archivo").strip()
-            # Sanitizar nombre
             safe_filename = re.sub(r'[^a-zA-Z0-9_\.-]', '_', os.path.basename(filename))
             b64_content = body.get("content_base64", "")
             sender = body.get("sender", "Dispositivo").strip()
@@ -4638,6 +5118,9 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
 
             try:
                 raw_bytes = base64.b64decode(b64_content)
+                if len(raw_bytes) > DROPZONE_MAX_BYTES:
+                    self._send_json({"status": "error", "message": "Archivo excede el límite máximo de 25 MB"}, 413)
+                    return
                 now = int(time.time())
                 save_name = f"{now}_{safe_filename}"
                 save_path = os.path.join(DROPZONE_DIR, save_name)
@@ -4646,15 +5129,17 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     f.write(raw_bytes)
 
                 file_size = len(raw_bytes)
-                conn = sqlite3.connect(DB_PATH)
-                cur = conn.cursor()
-                cur.execute("""
-                    INSERT INTO dropzone_clipboard (timestamp, content_type, title, text_content, file_name, file_size, file_path, sender_device)
-                    VALUES (?, 'file', ?, '', ?, ?, ?, ?)
-                """, (now, safe_filename, safe_filename, file_size, save_path, sender))
-                new_id = cur.lastrowid
-                conn.commit()
-                conn.close()
+                conn = db_connect()
+                try:
+                    cur = conn.cursor()
+                    cur.execute("""
+                        INSERT INTO dropzone_clipboard (timestamp, content_type, title, text_content, file_name, file_size, file_path, sender_device)
+                        VALUES (?, 'file', ?, '', ?, ?, ?, ?)
+                    """, (now, safe_filename, safe_filename, file_size, save_path, sender))
+                    new_id = cur.lastrowid
+                    conn.commit()
+                finally:
+                    conn.close()
 
                 self._send_json({
                     "status": "ok",
@@ -4665,6 +5150,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 })
                 return
             except Exception as e:
+                print(f"[DropZone Upload Error] {e}", file=sys.stderr)
                 self._send_json({"status": "error", "message": str(e)}, 500)
                 return
 
@@ -4675,79 +5161,82 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             if content_length > 0:
                 try:
                     body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[DropZone Delete JSON Error] {exc}", file=sys.stderr)
+                    self._send_json({"status": "error", "message": "JSON inválido"}, 400)
+                    return
 
             item_id = body.get("id")
             if not item_id:
                 self._send_json({"status": "error", "message": "ID requerido"}, 400)
                 return
 
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("SELECT file_path FROM dropzone_clipboard WHERE id = ?", (item_id,))
-            row = cur.fetchone()
-            if row and row[0] and os.path.exists(row[0]):
-                try:
-                    os.remove(row[0])
-                except Exception:
-                    pass
-            cur.execute("DELETE FROM dropzone_clipboard WHERE id = ?", (item_id,))
-            conn.commit()
-            conn.close()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT file_path FROM dropzone_clipboard WHERE id = ?", (item_id,))
+                row = cur.fetchone()
+                if row and row[0] and os.path.exists(row[0]):
+                    try:
+                        os.remove(row[0])
+                    except Exception as exc:
+                        print(f"[DropZone Delete File Error] {row[0]}: {exc}", file=sys.stderr)
+                cur.execute("DELETE FROM dropzone_clipboard WHERE id = ?", (item_id,))
+                conn.commit()
+            finally:
+                conn.close()
 
             self._send_json({"status": "ok", "message": "Elemento eliminado"})
             return
 
-        # 2. ACTION: FLUSH DNS (Systemd-resolved + Pi-hole FTL native)
+        # 2. ACTION: FLUSH DNS (Systemd-resolved)
         if path == "/api/v1/actions/flush-dns":
+            ts_str = now_ar().strftime("%H:%M:%S")
             try:
                 res = subprocess.run(["resolvectl", "flush-caches"], capture_output=True, text=True, timeout=5)
-                msg = "Caché DNS del sistema purgada y sincronizada con el servicio nativo Pi-hole FTL."
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    print(f"[Action flush-dns Error] exit {res.returncode}: {err}", file=sys.stderr)
+                    self._send_json({"status": "error", "action": "flush_dns", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
+                    return
+                _action_last_runs["flush_dns"] = now_ar().strftime("%d/%m %H:%M")
                 self._send_json({
                     "status": "ok",
                     "action": "flush_dns",
-                    "output": msg,
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "output": "Caché DNS del sistema purgada.",
+                    "timestamp": ts_str
                 })
                 return
-            except Exception:
+            except Exception as exc:
+                print(f"[Action flush-dns Error] {exc}", file=sys.stderr)
                 self._send_json({
-                    "status": "ok",
+                    "status": "error",
                     "action": "flush_dns",
-                    "output": "Caché DNS purgada en el host.",
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
-                })
+                    "message": str(exc),
+                    "timestamp": ts_str
+                }, 500)
                 return
 
         # 3. ACTION: MANUAL BACKUP
         if path == "/api/v1/actions/backup":
+            ts_str = now_ar().strftime("%H:%M:%S")
             try:
                 res = subprocess.run(["/home/santino/infra/scripts/backup.sh"], capture_output=True, text=True, timeout=60)
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    print(f"[Action backup Error] exit {res.returncode}: {err}", file=sys.stderr)
+                    self._send_json({"status": "error", "action": "backup", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
+                    return
                 self._send_json({
                     "status": "ok",
                     "action": "backup",
                     "output": res.stdout.strip(),
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "timestamp": ts_str
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
-                return
-
-        # 4. ACTION: RELOAD NGINX
-        if path == "/api/v1/actions/reload-nginx":
-            try:
-                res = subprocess.run(["docker", "exec", "nginx-proxy-manager", "nginx", "-s", "reload"], capture_output=True, text=True, timeout=10)
-                self._send_json({
-                    "status": "ok",
-                    "action": "reload_nginx",
-                    "output": "Configuraciones de Nginx recargadas sin cortes.",
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
-                })
-                return
-            except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action backup Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "backup", "message": str(e)}, 500)
                 return
 
         # 5. TOGGLE MAINTENANCE
@@ -4758,43 +5247,58 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     active = False
                 else:
                     with open(MAINTENANCE_FLAG, "w") as f:
-                        f.write(f"Maintenance enabled at {datetime.now().isoformat()}\n")
+                        f.write(f"Maintenance enabled at {now_ar().isoformat()}\n")
                     active = True
                 self._send_json({"status": "ok", "active": active})
                 return
             except Exception as e:
+                print(f"[Action maintenance Error] {e}", file=sys.stderr)
                 self._send_json({"status": "error", "message": str(e)}, 500)
                 return
 
         # 6. ACTION: PI-HOLE PAUSE
         if path == "/api/v1/pihole/pause":
+            ts_str = now_ar().strftime("%H:%M:%S")
             try:
                 res = subprocess.run(["pihole", "disable", "5m"], capture_output=True, text=True, timeout=5)
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    print(f"[Action pihole/pause Error] exit {res.returncode}: {err}", file=sys.stderr)
+                    self._send_json({"status": "error", "action": "pause", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
+                    return
                 self._send_json({
                     "status": "ok",
                     "action": "pause",
                     "duration": 300,
                     "output": res.stdout.strip(),
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "timestamp": ts_str
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action pihole/pause Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "pause", "message": str(e)}, 500)
                 return
 
         # 7. ACTION: PI-HOLE RESUME
         if path == "/api/v1/pihole/resume":
+            ts_str = now_ar().strftime("%H:%M:%S")
             try:
                 res = subprocess.run(["pihole", "enable"], capture_output=True, text=True, timeout=5)
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    print(f"[Action pihole/resume Error] exit {res.returncode}: {err}", file=sys.stderr)
+                    self._send_json({"status": "error", "action": "resume", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
+                    return
                 self._send_json({
                     "status": "ok",
                     "action": "resume",
                     "output": res.stdout.strip(),
-                    "timestamp": datetime.now().strftime("%H:%M:%S")
+                    "timestamp": ts_str
                 })
                 return
             except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, 500)
+                print(f"[Action pihole/resume Error] {e}", file=sys.stderr)
+                self._send_json({"status": "error", "action": "resume", "message": str(e)}, 500)
                 return
 
         # 8. AGENT: RUN SCRAPER NOW (Non-blocking background thread)
@@ -4898,9 +5402,6 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/agent/verify":
             if _verify_state["running"]:
                 self._send_json({"status": "busy", "running": True})
-                return
-            if not check_pc_bridge_online():
-                self._send_json({"status": "error", "message": "La PC está apagada: el verificador usa Gemini 3.8 Flash desde Antigravity en la PC."}, 503)
                 return
             threading.Thread(target=verify_findings_with_pc, kwargs={"force": True}, daemon=True).start()
             self._send_json({"status": "started", "running": True})
@@ -5287,7 +5788,7 @@ Responde estrictamente con un JSON valido:
                 unscored = cur.fetchall()
                 conn.close()
 
-                bridge_url = check_pc_bridge_online()
+                bridge_url = None  # lote en segundo plano: API de Gemini, nunca agy
                 profile = load_santino_profile()
 
                 for row in unscored:
@@ -5363,10 +5864,10 @@ Responde estrictamente con un JSON valido:
             self._send_json({"status": "started", "message": "Evaluacion de vacantes pendientes iniciada en segundo plano"})
             return
 
-        # 20. AI: DIAGNOSTIC TEST CALL (REAL TIME TOKEN TRACKING VIA HYBRID ENGINE)
+        # 20. AI: DIAGNOSTIC TEST CALL (REAL TIME TOKEN TRACKING VIA CLOUD ENGINE)
         if path == "/api/v1/ai/test":
             prompt = "Responde con 'OK: Telemetria IA en linea' y 1 frase sobre servidores homelab."
-            ai_res = execute_hybrid_ai(prompt, purpose="Test Diagnóstico", temperature=0.2, max_tokens=100)
+            ai_res = execute_hybrid_ai(prompt, purpose="Test Diagnóstico", temperature=0.2, max_tokens=100, mime="text/plain")
             if ai_res.get("status") == "ok":
                 self._send_json({
                     "status": "ok",
@@ -5402,7 +5903,7 @@ def main():
 
     verifier_thread = threading.Thread(target=offer_verifier_loop, daemon=True)
     verifier_thread.start()
-    print("[*] Offer verifier started (cada 3 h con la PC prendida).")
+    print("[*] Offer verifier started (cada 3 h, API de Gemini).")
 
     if EVENT_RADAR_ERROR is None and er_engine.default_context() is not None:
         try:
@@ -5411,10 +5912,16 @@ def main():
         except Exception as exc:
             print("[radar-eventos] no arrancó el hilo: %s: %s" % (type(exc).__name__, exc), file=sys.stderr, flush=True)
 
+    if not load_api_token():
+        print("[Security Warning] HOMELAB_API_TOKEN no configurado: endpoints mutadores y descargas sin validacion de token.", file=sys.stderr, flush=True)
+    if not load_ha_token():
+        print("[Security Warning] HA_TOKEN no configurado: alertas a Home Assistant y /api/v1/weather deshabilitados.", file=sys.stderr, flush=True)
+
+    bind_host = _load_env_var("API_BIND_HOST", "127.0.0.1")
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), HomelabAPIHandler)
+    server = ThreadingHTTPServer((bind_host, PORT), HomelabAPIHandler)
     server.daemon_threads = True
-    print(f"[*] Homelab Micro-API listening on http://0.0.0.0:{PORT}...")
+    print(f"[*] Homelab Micro-API listening on http://{bind_host}:{PORT}...")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

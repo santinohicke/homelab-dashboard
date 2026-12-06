@@ -133,7 +133,7 @@ LUMA_CALENDARS: Tuple[Tuple[str, str, Optional[str], int], ...] = (
     # 2.2
     ("SpaceXSI for Buenos Aires", "cal-qZ9c7FxciPsFdc4", "spacexai-buenos-aires", 1),
     ("SpaceXSI for Rosario", "cal-yCEmSt4mqKs8QfQ", None, 0),
-    ("Codex Meetups 🇦🇷", "cal-cyEjSs8kNGXZwdX", "CodexAr", 1),
+    ("Codex Meetups", "cal-cyEjSs8kNGXZwdX", "CodexAr", 1),
     ("Hack & Chill", "cal-UCCTOI5jo3Cyu52", "hackandchill", 1),
     ("Crecimiento", "cal-aJICddsQgBXyl0P", "crecimiento", 0),
     ("Nexa", "cal-Up5cGEUDcNp2BBE", None, 0),

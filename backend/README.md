@@ -37,11 +37,13 @@ Un microservicio de telemetría y operaciones diseñado para correr en servidore
 | `POST` | `/api/v1/actions/gfs-purge` | Aplica la política de retención GFS (7 diarios, 4 semanales, 1 mensual). |
 | `POST` | `/api/v1/actions/morning-briefing` | Genera y despacha el resumen matutino ejecutivo de 3 líneas vía Push. |
 | `POST` | `/api/v1/actions/flush-dns` | Purga la caché DNS de Pi-hole (`pihole restartdns`). |
-| `POST` | `/api/v1/actions/backup` | Dispara el snapshot manual atómico de Vaultwarden y Home Assistant. |
-| `POST` | `/api/v1/actions/reload-nginx` | Recarga configuraciones del proxy inverso sin reiniciar conexiones. |
+| `POST` | `/api/v1/actions/backup` | Dispara el snapshot manual consistente (`sqlite3.backup`) de Vaultwarden, NPM y `metrics.db`. |
+| `GET` | `/api/v1/docker/containers` | Lista real de contenedores Docker activos y estado sin exponer Portainer. |
+| `POST` | `/api/v1/docker/restart` | Reinicio allowlisted de contenedores del homelab con verificación de código de salida. |
+| `GET` | `/api/v1/weather` | Clima en vivo de Buenos Aires vía Open-Meteo (gratuito, sin API key). |
 | `GET/POST`| `/api/v1/maintenance` | Consulta o activa/desactiva la bandera de modo mantenimiento (`maintenance.flag`). |
-| `GET` | `/api/v1/cron/tasks` | Lista las 8 tareas programadas del host con estado y periodicidad. |
-| `GET` | `/api/v1/alerts` | Historial de alertas proactivas emitidas a Home Assistant y registradas en SQLite. |
+| `GET` | `/api/v1/cron/tasks` | Lista las tareas reales del host con estado y última ejecución registrada. |
+| `GET` | `/api/v1/alerts` | Historial de alertas proactivas emitidas por `ntfy` y registradas en SQLite. |
 | `GET` | `/api/v1/network/speedtest` | Historial de pruebas de velocidad y latencias de enlace WAN/DNS. |
 | `GET` | `/api/v1/dropzone/items` | Lista elementos compartidos en el DropZone y portapapeles compartido. |
 | `POST` | `/api/v1/dropzone/text` | Envía un texto o URL al portapapeles compartido del Homelab. |

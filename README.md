@@ -40,12 +40,11 @@ Una aplicación web progresiva (**PWA**) de alto impacto visual desarrollada en 
 ### 1. Centro de Control
 * **Dynamic Island Expandible**: Cabecera interactiva con efecto de morphing físico (altura dinámica según contenido), selector de estado y widgets rápidos.
 * **DropZone Privado & Portapapeles Universal**: Alternativa soberana a AirDrop en pestaña dedicada para transferir fotos, archivos y texto/links entre PC y iPhone a velocidad LAN sin nubes intermedias.
-* **Rack 3D Interactivo de Contenedores**: Modelo tridimensional de gabinete de rack 19" con rieles extensibles en perspectiva CSS 3D. Al hacer clic en cualquier unidad (Dashboard, HA, Vaultwarden, Kuma, NPM, Pi-hole, Portainer, Cloudflared):
-  * **Inteligencia Cromática Semántica**: Analizador semántico de logs (`getLogLineClass`) que clasifica líneas por prioridad (verde esmeralda para estados nominales, arranque y códigos 200/OK; ámbar para advertencias; rojo rosa restringido a fallos críticos genuinos). Elimina falsos positivos causados por nombres de servicios (`fail2ban`) o estadísticas de ping ICMP (`0 errors`).
+* **Rack 3D Interactivo de Contenedores**: Modelo tridimensional de gabinete de rack 19" con rieles extensibles en perspectiva CSS 3D alimentado en vivo desde `/api/v1/docker/containers` (Dashboard, Vaultwarden, NPM, Fail2ban, Tex AI):
+  * **Inteligencia Cromática Semántica**: Analizador semántico de logs reales (`/api/v1/docker/logs`) que clasifica líneas por prioridad (verde esmeralda para estados nominales, arranque y códigos 200/OK; lima frío para advertencias; rojo rosa restringido a fallos críticos genuinos).
   * **Ergonomía Móvil Adaptativa**: En dispositivos móviles (<1024px), la tarjeta se expande verticalmente colocando el bastidor 3D interactivo arriba y la terminal de logs en flujo estándar abajo sin tapar el modelo tridimensional.
-  * **Acciones en Vivo**: Botones para copiar logs, refrescar stream y reiniciar contenedores directamente vía Portainer API.
-* **Monitoreo Uptime Kuma**: Franja de disponibilidad histórica de 30 días con badges de latencia ICMP/HTTP por microservicio.
-* **Desglose de Almacenamiento SSD**: Gráfica de barra apilada multi-segmento que clasifica el uso del disco `/dev/sda3` (Sistema Operativo, Capas Docker, Logs y Espacio Libre).
+  * **Acciones en Vivo**: Botones para copiar logs, refrescar stream y reiniciar contenedores allowlisted vía `POST /api/v1/docker/restart` (sin exponer Portainer ni sockets Docker).
+* **Desglose de Almacenamiento SSD**: Estado real de disco (`/dev/sda3`) y consumo de capas Docker (`/api/v1/docker/storage`).
 * **Estimador de Consumo Eléctrico & Costo en Pesos ($ ARS)**: Cálculo en tiempo real de la potencia en vatios del procesador Intel (~16W a 22W), proyección mensual en kWh, tarifa configurable y comparativa de ahorro de energía (~92%) frente a una PC de escritorio convencional.
 * **Modo Mantenimiento Global**: Interruptor en cabecera que despliega un banner cristalino en ámbar alertando sobre tareas programadas o actualizaciones en curso.
 
@@ -130,7 +129,7 @@ Una aplicación web progresiva (**PWA**) de alto impacto visual desarrollada en 
 * **Catálogo editable**: la tabla `event_sources` se administra desde la solapa Fuentes (alta, activar/desactivar, borrar). Solo acepta tipos conocidos y URLs `https://` que resuelvan a IP pública (bloqueo de SSRF: loopback, LAN, Tailscale 100.64.0.0/10, link-local, y redirects hacia esos rangos) y respeta `robots.txt`.
 * **Pasada cada 6 h** en un hilo daemon propio, con lock (una pasada a la vez), tope de duración, 1 request cada 3 s por dominio, User-Agent identificable y una línea por fuente en `api.log`.
 * **Dedupe** por id de origen, URL canónica y título normalizado + fecha local; si el evento llega por varias fuentes gana la de datos más ricos y se guardan todas sus URLs. Los cambios de fecha o lugar actualizan sin volver a avisar y lo que desaparece de su fuente se marca, no se borra.
-* **Push agrupado por Home Assistant**: como máximo uno por tipo y pasada (nuevos, cierres a 7 días o menos, páginas que cambiaron, fuentes con problemas). Una fuente alerta si falla 24 h seguidas o, en agregadoras, si da 0 resultados 3 días.
+* **Push agrupado por `ntfy`**: como máximo uno por tipo y pasada (nuevos, cierres a 7 días o menos, páginas que cambiaron, fuentes con problemas). Una fuente alerta si falla 24 h seguidas o, en agregadoras, si da 0 resultados 3 días.
 * **Auto-descubrimiento**: un calendario de Luma que aparece en 2 o más eventos del discover se propone en Fuentes para seguirlo con un clic.
 * **UI**: pestaña junto a Radar IT, solapas por categoría con fecha y hora de Argentina y días al cierre, en Apple Glass cian, pensada para iPhone.
 * **Descartar y Mis inscripciones**: cada evento se puede descartar (no vuelve en las pasadas siguientes y se puede restaurar) o marcar "Me inscribí", que lo mueve a la solapa Mis inscripciones.

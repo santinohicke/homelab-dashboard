@@ -920,33 +920,32 @@ def dispatch_ha_alert(title, message, alert_type="system", severity="warning", m
             return False
 
     notified = False
-    ha_token = load_ha_token()
-    if not ha_token:
-        print("[Alert Dispatch Warning] HA_TOKEN no configurado en entorno/.env; alerta no enviada a HA.", file=sys.stderr)
+    ntfy_topic = _load_env_var("NTFY_TOPIC")
+    ntfy_url = _load_env_var("NTFY_URL", "https://ntfy.sh").rstrip("/")
+    if not ntfy_topic:
+        print("[Alert Dispatch Warning] NTFY_TOPIC no configurado en entorno/.env; alerta no enviada.", file=sys.stderr)
     else:
-        # 1. Enviar notificación a Home Assistant (persistent notification + iPhone si está disponible)
-        endpoints = [
-            ("http://127.0.0.1:8123/api/services/persistent_notification/create", {"title": title, "message": message}),
-            ("http://127.0.0.1:8123/api/services/notify/mobile_app_santinos_iphone", {"title": title, "message": message})
-        ]
-        for ep_url, payload in endpoints:
-            try:
-                data = json.dumps(payload).encode("utf-8")
-                req = urllib.request.Request(
-                    ep_url,
-                    data=data,
-                    headers={
-                        "Authorization": f"Bearer {ha_token}",
-                        "Content-Type": "application/json"
-                    }
-                )
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    if 200 <= resp.status < 300:
-                        notified = True
-                    else:
-                        print(f"[Alert Dispatch Error] {ep_url}: HTTP {resp.status}", file=sys.stderr)
-            except Exception as exc:
-                print(f"[Alert Dispatch Error] {ep_url}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        prio_map = {"critical": 5, "high": 4, "warning": 3, "info": 3, "low": 2}
+        payload = {
+            "topic": ntfy_topic,
+            "title": str(title or "Homelab"),
+            "message": str(message or ""),
+            "priority": prio_map.get(str(severity).lower(), 3),
+        }
+        try:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                ntfy_url,
+                data=data,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if 200 <= resp.status < 300:
+                    notified = True
+                else:
+                    print(f"[Alert Dispatch Error] {ntfy_url}: HTTP {resp.status}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[Alert Dispatch Error] {ntfy_url}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     if notified:
         with _alerts_lock:
@@ -1275,34 +1274,40 @@ def get_docker_containers():
         return None, err
 
 
-def get_ha_weather(entity_id="weather.forecast_casa"):
-    """Lee clima desde Home Assistant server-side sin exponer HA_TOKEN al frontend."""
-    ha_token = load_ha_token()
-    if not ha_token:
-        print("[Weather Warning] HA_TOKEN no configurado en entorno/.env", file=sys.stderr)
-        return None, "HA_TOKEN no configurado"
-    url = f"http://127.0.0.1:8123/api/states/{entity_id}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {ha_token}",
-            "Accept": "application/json"
-        }
+_WMO_WEATHER_MAP = {
+    0: "Despejado", 1: "Mayormente despejado", 2: "Parcialmente nublado", 3: "Nublado",
+    45: "Niebla", 48: "Niebla con escarcha",
+    51: "Llovizna leve", 53: "Llovizna", 55: "Llovizna intensa",
+    61: "Lluvia leve", 63: "Lluvia", 65: "Lluvia fuerte",
+    80: "Chaparrones leves", 81: "Chaparrones", 82: "Chaparrones fuertes",
+    95: "Tormenta", 96: "Tormenta con granizo", 99: "Tormenta fuerte",
+}
+
+
+def get_ha_weather(entity_id="open-meteo-ba"):
+    """Lee clima real de Buenos Aires via Open-Meteo (gratis, sin API key)."""
+    lat = _load_env_var("WEATHER_LAT", "-34.6037")
+    lon = _load_env_var("WEATHER_LON", "-58.3816")
+    url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+        "&current=temperature_2m,relative_humidity_2m,weather_code&timezone=America%2FArgentina%2FBuenos_Aires"
     )
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "Homelab-API/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             if not (200 <= resp.status < 300):
                 err = f"HTTP {resp.status}"
                 print(f"[Weather Error] {err}", file=sys.stderr)
                 return None, err
             data = json.loads(resp.read().decode("utf-8"))
-        attrs = data.get("attributes") if isinstance(data.get("attributes"), dict) else {}
+        cur = data.get("current") if isinstance(data.get("current"), dict) else {}
+        code = cur.get("weather_code")
         return {
-            "temp": attrs.get("temperature"),
-            "condition": data.get("state"),
-            "humidity": attrs.get("humidity"),
-            "updated_at": data.get("last_updated") or data.get("last_changed"),
-            "entity_id": data.get("entity_id") or entity_id
+            "temp": cur.get("temperature_2m"),
+            "condition": _WMO_WEATHER_MAP.get(code, "Variable"),
+            "humidity": cur.get("relative_humidity_2m"),
+            "updated_at": cur.get("time"),
+            "entity_id": entity_id,
         }, None
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
@@ -5914,8 +5919,8 @@ def main():
 
     if not load_api_token():
         print("[Security Warning] HOMELAB_API_TOKEN no configurado: endpoints mutadores y descargas sin validacion de token.", file=sys.stderr, flush=True)
-    if not load_ha_token():
-        print("[Security Warning] HA_TOKEN no configurado: alertas a Home Assistant y /api/v1/weather deshabilitados.", file=sys.stderr, flush=True)
+    if not _load_env_var("NTFY_TOPIC"):
+        print("[Alert Warning] NTFY_TOPIC no configurado: notificaciones push via ntfy deshabilitadas.", file=sys.stderr, flush=True)
 
     bind_host = _load_env_var("API_BIND_HOST", "127.0.0.1")
     ThreadingHTTPServer.allow_reuse_address = True

@@ -9,7 +9,7 @@ import random
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Callable, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 if TYPE_CHECKING:  # solo para anotaciones; net.py vive en otra tarea
     from .net import Fetcher
@@ -28,6 +28,7 @@ class RadarContext:
     sleep: Callable[[float], None]
     log: Callable[[str], None]
     rng: random.Random
+    ai_reviewer: Optional[Callable[..., Any]] = None
 
 
 def connect(ctx_or_path: Union[RadarContext, str]) -> sqlite3.Connection:

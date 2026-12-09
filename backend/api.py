@@ -21,6 +21,7 @@ import urllib.request
 import urllib.error
 import base64
 import gzip
+import hashlib
 import hmac
 import re
 import unicodedata
@@ -2797,6 +2798,7 @@ def run_agent_job_scraper(target_id=None, force=True):
         print(f"  [Cand {idx+1}] {sc['title']} | {sc['company']} | {sc['modality']} | {sc['location']}", file=sys.stderr)
 
     total_new = 0
+    new_finding_ids = []
     if selected_candidates:
         profile = load_santino_profile()
         job_lines = []
@@ -2906,6 +2908,7 @@ Responde estrictamente con un JSON valido:
                         INSERT INTO agent_findings (target_id, timestamp, title, company, modality, summary, link, is_read, is_archived, is_applied, match_score, match_reason, missing_skills, language, location)
                         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)
                     """, (match_target_id, now, title, company, modality, summary, link, m_score, m_reason, m_skills, m_lang, src_cand.get("location", "")))
+                    new_finding_ids.append(cur.lastrowid)
                     total_new += 1
                     print(f"[Scraper] Inserted NEW finding: {title} | {company} ({link})", file=sys.stderr)
                 else:
@@ -2913,6 +2916,17 @@ Responde estrictamente con un JSON valido:
 
     cur.execute("UPDATE agent_targets SET last_checked = ? WHERE active = 1", (now,))
     conn.commit()
+    if new_finding_ids:
+        try:
+            from event_radar import ai_filter as _er_ai_filter
+            rev = _er_ai_filter.review_new_internships(
+                conn, new_finding_ids,
+                log=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+            conn.commit()
+            total_new = max(0, total_new - int(rev.get("dismissed", 0)))
+        except Exception as exc:
+            print(f"[Scraper Haiku Filter Error] {exc}", file=sys.stderr, flush=True)
     conn.close()
 
     msg = f"Rastreo completado: {total_new} nuevas vacantes incorporadas" if total_new > 0 else "Rastreo completado: Todos los portales están al día (0 vacantes nuevas sin postular)."
@@ -3168,6 +3182,7 @@ def scan_top_companies():
             return {"status": "busy"}
         _top_scan_state["scanning"] = True
     new_findings = []
+    new_finding_ids = []
     try:
         # timeout: si otro proceso esta escribiendo (scraper, evaluacion de match) espera en vez de fallar con "database is locked"
         conn = sqlite3.connect(DB_PATH, timeout=60)
@@ -3219,13 +3234,27 @@ def scan_top_companies():
                                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, '', '[]', 'es', ?)""",
                             (target_id, int(time.time()), e["title"], name, f"TOP · {e['label']}",
                              f"{TOP_TIERS[tier]} · vía {e['source']}", e["link"], e.get("location", "")))
-                new_findings.append((name, e["title"]))
+                fid = cur.lastrowid
+                new_finding_ids.append(fid)
+                new_findings.append((fid, name, e["title"]))
             conn.commit()
+        if new_finding_ids:
+            try:
+                from event_radar import ai_filter as _er_ai_filter
+                rev = _er_ai_filter.review_new_internships(
+                    conn, new_finding_ids,
+                    log=lambda line: print(line, file=sys.stderr, flush=True),
+                )
+                conn.commit()
+                dismissed_set = rev.get("dismissed_ids") or set()
+                new_findings = [item for item in new_findings if item[0] not in dismissed_set]
+            except Exception as exc:
+                print(f"[Top Companies Haiku Filter Error] {exc}", file=sys.stderr, flush=True)
         conn.close()
         # Una sola push por escaneo, agrupada por empresa
         if new_findings:
-            companies = list(dict.fromkeys(n for n, _ in new_findings))
-            msg = (f"{new_findings[0][1]} ({new_findings[0][0]})" if len(new_findings) == 1
+            companies = list(dict.fromkeys(n for _, n, _ in new_findings))
+            msg = (f"{new_findings[0][2]} ({new_findings[0][1]})" if len(new_findings) == 1
                    else f"{len(new_findings)} pasantías nuevas: {', '.join(companies[:6])}")
             dispatch_ha_alert("Pasantía en empresa top", msg + " - revisá el Radar IT y postulate ya.",
                               alert_type="top_company_internship", severity="info")
@@ -3538,6 +3567,8 @@ def agent_scheduler_loop():
 
 def telemetry_collector_loop():
     loop_count = 0
+    # Evitar contención de CPU/Docker durante los primeros segundos del arranque
+    time.sleep(25)
     while True:
         try:
             ts = int(time.time())
@@ -3650,8 +3681,107 @@ def telemetry_collector_loop():
         time.sleep(60)
 
 # -------------------------------------------------------------
-# 2. HTTP HANDLER
+# 2. CACHE TTL SINGLEFLIGHT + HTTP HANDLER + SESION PERSISTENTE
 # -------------------------------------------------------------
+_TTL_CACHE = {}
+_TTL_CACHE_META_LOCK = threading.Lock()
+_TTL_KEY_LOCKS = {}
+
+
+def _ttl_cache_clear():
+    with _TTL_CACHE_META_LOCK:
+        _TTL_CACHE.clear()
+
+
+def _ttl_cache_invalidate(*keys):
+    with _TTL_CACHE_META_LOCK:
+        for k in keys:
+            _TTL_CACHE.pop(k, None)
+
+
+def _ttl_cache_call(key, ttl_s, fn, *, cache_errors=False):
+    """Cache en memoria con singleflight por clave para evitar tormentas de subprocesses."""
+    if os.environ.get("HOMELAB_DISABLE_CACHE") == "1" or ttl_s <= 0:
+        return fn()
+    now_m = time.monotonic()
+    entry = _TTL_CACHE.get(key)
+    if entry is not None and entry[0] > now_m:
+        return entry[1]
+    with _TTL_CACHE_META_LOCK:
+        key_lock = _TTL_KEY_LOCKS.setdefault(key, threading.Lock())
+    with key_lock:
+        now_m = time.monotonic()
+        entry = _TTL_CACHE.get(key)
+        if entry is not None and entry[0] > now_m:
+            return entry[1]
+        val = fn()
+        should_store = cache_errors or not (
+            (isinstance(val, tuple) and len(val) == 2 and val[1] is not None)
+            or (isinstance(val, dict) and val.get("status") == "error")
+        )
+        if should_store:
+            _TTL_CACHE[key] = (time.monotonic() + ttl_s, val)
+        return val
+
+
+_SESSION_COOKIE_NAME = "hl_session"
+_SESSION_TTL_S = 90 * 86400
+_LOGIN_WINDOW_S = 300
+_LOGIN_MAX_ATTEMPTS = 8
+_login_attempts = {}
+_login_attempts_lock = threading.Lock()
+
+
+def load_dashboard_password():
+    return _load_env_var("DASHBOARD_PASSWORD")
+
+
+def _load_session_secret():
+    secret = _load_env_var("SESSION_SECRET")
+    if secret:
+        return secret
+    # Fallback determinista por proceso si no hay SESSION_SECRET explicito en .env
+    pw = load_dashboard_password()
+    return hashlib.sha256(f"hl-session:{pw}".encode("utf-8")).hexdigest() if pw else ""
+
+
+def _sign_session(exp_ts):
+    secret = _load_session_secret()
+    if not secret:
+        return ""
+    msg = str(int(exp_ts)).encode("ascii")
+    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"{int(exp_ts)}.{sig}"
+
+
+def _verify_session_value(value):
+    if not value or "." not in value:
+        return False
+    secret = _load_session_secret()
+    if not secret:
+        return False
+    exp_str, sig = value.split(".", 1)
+    try:
+        exp_ts = int(exp_str)
+    except ValueError:
+        return False
+    if exp_ts < int(time.time()):
+        return False
+    expected = hmac.new(secret.encode("utf-8"), exp_str.encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _extract_cookie(cookie_header, name):
+    if not cookie_header:
+        return ""
+    for part in cookie_header.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == name:
+                return v.strip()
+    return ""
+
+
 class HomelabAPIHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self):
         origin = self.headers.get("Origin") if self.headers else None
@@ -3661,25 +3791,48 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Token")
 
-    def _check_api_token(self):
+    def _has_valid_session(self):
+        cookie_hdr = self.headers.get("Cookie", "") if self.headers else ""
+        return _verify_session_value(_extract_cookie(cookie_hdr, _SESSION_COOKIE_NAME))
+
+    def _has_valid_api_token(self):
         expected = load_api_token()
         if not expected:
-            return True
+            return False
         provided = (self.headers.get("X-API-Token") or "").strip() if self.headers else ""
         if not provided and self.headers:
             auth = (self.headers.get("Authorization") or "").strip()
             if auth.lower().startswith("bearer "):
                 provided = auth[7:].strip()
-        if provided and hmac.compare_digest(provided, expected):
+        return bool(provided and hmac.compare_digest(provided, expected))
+
+    def _check_dashboard_auth(self):
+        pw = load_dashboard_password()
+        if not pw:
+            return True
+        if self._has_valid_session() or self._has_valid_api_token():
             return True
         self._send_json({"status": "error", "error": "No autorizado"}, 401)
         return False
 
-    def _send_json(self, data, status=200):
-        body = json.dumps(data, indent=2).encode("utf-8")
+    def _check_api_token(self):
+        expected = load_api_token()
+        if not expected:
+            return True
+        if self._has_valid_api_token() or (load_dashboard_password() and self._has_valid_session()):
+            return True
+        self._send_json({"status": "error", "error": "No autorizado"}, 401)
+        return False
+
+    def _send_json(self, data, status=200, extra_headers=None):
+        body = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self._send_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -3707,6 +3860,18 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+
+        if path == "/api/v1/auth/status":
+            pw = load_dashboard_password()
+            self._send_json({
+                "auth_required": bool(pw),
+                "authenticated": bool((not pw) or self._has_valid_session() or self._has_valid_api_token()),
+            })
+            return
+
+        if not self._check_dashboard_auth():
+            return
+
         if path == "/api/v1/events" or path.startswith("/api/v1/events/"):
             return self._handle_event_radar("GET", parsed)
 
@@ -3718,7 +3883,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             disk = read_disk()
             uptime = read_uptime()
             net = read_network_rates()
-            ping = read_ping_ms()
+            ping = _ttl_cache_call("ping_1111", 30, lambda: read_ping_ms("1.1.1.1"), cache_errors=True)
             maint = os.path.exists(MAINTENANCE_FLAG)
             
             self._send_json({
@@ -3736,161 +3901,171 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 2. HISTORICAL TELEMETRY (For Charts & Yesterday Comparison)
+        # 2. HISTORICAL TELEMETRY (For Charts & Yesterday Comparison; cacheado 30s)
         if path == "/api/v1/telemetry":
             range_val = query.get("range", ["24h"])[0]
-            now = int(time.time())
-            seconds_map = {
-                "1h": 3600,
-                "24h": 86400,
-                "7d": 7 * 86400,
-                "30d": 30 * 86400,
-                "historic": 30 * 86400
-            }
-            duration = seconds_map.get(range_val, 86400)
-            since = now - duration
+            def _fetch_telemetry():
+                now = int(time.time())
+                seconds_map = {
+                    "1h": 3600,
+                    "24h": 86400,
+                    "7d": 7 * 86400,
+                    "30d": 30 * 86400,
+                    "historic": 30 * 86400
+                }
+                duration = seconds_map.get(range_val, 86400)
+                since = now - duration
 
-            conn = db_connect()
-            try:
-                cur = conn.cursor()
-                # Una sola query cubre ventana actual + 24h previas para comparativa sin N+1
-                cur.execute("""
-                    SELECT timestamp, cpu_percent, ram_used_mb, temp_c, disk_used_gb, net_rx_kbps, net_tx_kbps, ping_ms
-                    FROM metrics
-                    WHERE timestamp >= ?
-                    ORDER BY timestamp ASC
-                """, (since - 86400 - 300,))
-                all_rows = cur.fetchall()
-            finally:
-                conn.close()
+                conn = db_connect()
+                try:
+                    cur = conn.cursor()
+                    # Una sola query cubre ventana actual + 24h previas para comparativa sin N+1
+                    cur.execute("""
+                        SELECT timestamp, cpu_percent, ram_used_mb, temp_c, disk_used_gb, net_rx_kbps, net_tx_kbps, ping_ms
+                        FROM metrics
+                        WHERE timestamp >= ?
+                        ORDER BY timestamp ASC
+                    """, (since - 86400 - 300,))
+                    all_rows = cur.fetchall()
+                finally:
+                    conn.close()
 
-            all_ts = [r[0] for r in all_rows]
-            rows = [r for r in all_rows if r[0] >= since]
+                all_ts = [r[0] for r in all_rows]
+                rows = [r for r in all_rows if r[0] >= since]
 
-            # Downsample if too many points for smooth rendering
-            max_points = 24 if range_val == "24h" else 30
-            step = max(1, len(rows) // max_points) if rows else 1
-            sampled = rows[::step] if rows else []
+                # Downsample if too many points for smooth rendering
+                max_points = 24 if range_val == "24h" else 30
+                step = max(1, len(rows) // max_points) if rows else 1
+                sampled = rows[::step] if rows else []
 
-            cpu_series = []
-            ram_series = []
-            temp_series = []
-            net_series = []
-            latency_series = []
+                cpu_series = []
+                ram_series = []
+                temp_series = []
+                net_series = []
+                latency_series = []
 
-            for r in sampled:
-                ts = r[0]
-                t_str = fromtimestamp_ar(ts).strftime("%H:%M" if range_val in ["1h", "24h"] else "%d/%m")
+                for r in sampled:
+                    ts = r[0]
+                    t_str = fromtimestamp_ar(ts).strftime("%H:%M" if range_val in ["1h", "24h"] else "%d/%m")
 
-                # Busqueda binaria O(log N) del registro real mas cercano a ts - 86400 (±300s)
-                prev_ts = ts - 86400
-                idx = bisect_left(all_ts, prev_ts)
-                best_prev = None
-                best_diff = 301
-                for cand in (idx - 1, idx):
-                    if 0 <= cand < len(all_rows):
-                        diff = abs(all_rows[cand][0] - prev_ts)
-                        if diff < best_diff and all_rows[cand][1] is not None:
-                            best_diff = diff
-                            best_prev = round(all_rows[cand][1], 1)
+                    # Busqueda binaria O(log N) del registro real mas cercano a ts - 86400 (±300s)
+                    prev_ts = ts - 86400
+                    idx = bisect_left(all_ts, prev_ts)
+                    best_prev = None
+                    best_diff = 301
+                    for cand in (idx - 1, idx):
+                        if 0 <= cand < len(all_rows):
+                            diff = abs(all_rows[cand][0] - prev_ts)
+                            if diff < best_diff and all_rows[cand][1] is not None:
+                                best_diff = diff
+                                best_prev = round(all_rows[cand][1], 1)
 
-                cpu_series.append({
-                    "time": t_str,
-                    "val": round(r[1], 1) if r[1] is not None else None,
-                    "prevVal": best_prev
-                })
-                ram_series.append({
-                    "time": t_str,
-                    "val": round(r[2] / 1024.0, 2) if r[2] is not None else None
-                })
-                temp_series.append({
-                    "time": t_str,
-                    "val": round(r[3], 1) if r[3] is not None else None
-                })
-                net_series.append({
-                    "time": t_str,
-                    "val": round(r[5], 1) if r[5] is not None else None,
-                    "val2": round(r[6], 1) if r[6] is not None else None
-                })
-                latency_series.append({
-                    "time": t_str,
-                    "val": round(r[7], 1) if r[7] is not None else None
-                })
+                    cpu_series.append({
+                        "time": t_str,
+                        "val": round(r[1], 1) if r[1] is not None else None,
+                        "prevVal": best_prev
+                    })
+                    ram_series.append({
+                        "time": t_str,
+                        "val": round(r[2] / 1024.0, 2) if r[2] is not None else None
+                    })
+                    temp_series.append({
+                        "time": t_str,
+                        "val": round(r[3], 1) if r[3] is not None else None
+                    })
+                    net_series.append({
+                        "time": t_str,
+                        "val": round(r[5], 1) if r[5] is not None else None,
+                        "val2": round(r[6], 1) if r[6] is not None else None
+                    })
+                    latency_series.append({
+                        "time": t_str,
+                        "val": round(r[7], 1) if r[7] is not None else None
+                    })
 
-            self._send_json({
-                "range": range_val,
-                "samples_count": len(sampled),
-                "cpu": cpu_series,
-                "ram": ram_series,
-                "temp": temp_series,
-                "network": net_series,
-                "latency": latency_series
-            })
+                return {
+                    "range": range_val,
+                    "samples_count": len(sampled),
+                    "cpu": cpu_series,
+                    "ram": ram_series,
+                    "temp": temp_series,
+                    "network": net_series,
+                    "latency": latency_series
+                }
+
+            self._send_json(_ttl_cache_call(f"telemetry:{range_val}", 30.0, _fetch_telemetry))
             return
 
-        # 3. TAILSCALE LIVE MESH STATUS
+        # 3. TAILSCALE LIVE MESH STATUS (cacheado 30s)
         if path == "/api/v1/tailscale":
-            try:
+            def _fetch_tailscale():
                 res = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5)
-                if res.returncode == 0:
-                    data = json.loads(res.stdout)
-                    nodes = []
-                    self_node = data.get("Self", {})
+                if res.returncode != 0:
+                    return None, (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:150]
+                data = json.loads(res.stdout)
+                nodes = []
+                self_node = data.get("Self", {})
+                nodes.append({
+                    "name": self_node.get("HostName", "lenovo-server"),
+                    "dns": self_node.get("DNSName", "").rstrip("."),
+                    "ip": self_node.get("TailscaleIPs", ["100.64.0.10"])[0],
+                    "os": self_node.get("OS", "linux"),
+                    "online": True,
+                    "self": True,
+                    "active": True,
+                    "rx_bytes": self_node.get("RxBytes", 0),
+                    "tx_bytes": self_node.get("TxBytes", 0)
+                })
+                peers = data.get("Peer", {})
+                funnel_nodes_count = 0
+                for p in peers.values():
+                    name = p.get("HostName", "device")
+                    if "funnel-ingress" in name.lower():
+                        funnel_nodes_count += 1
+                        continue
                     nodes.append({
-                        "name": self_node.get("HostName", "lenovo-server"),
-                        "dns": self_node.get("DNSName", "").rstrip("."),
-                        "ip": self_node.get("TailscaleIPs", ["100.64.0.10"])[0],
-                        "os": self_node.get("OS", "linux"),
-                        "online": True,
-                        "self": True,
-                        "active": True,
-                        "rx_bytes": self_node.get("RxBytes", 0),
-                        "tx_bytes": self_node.get("TxBytes", 0)
+                        "name": name,
+                        "dns": p.get("DNSName", "").rstrip("."),
+                        "ip": p.get("TailscaleIPs", [""])[0],
+                        "os": p.get("OS", "unknown"),
+                        "online": p.get("Online", False),
+                        "self": False,
+                        "active": p.get("Active", False),
+                        "rx_bytes": p.get("RxBytes", 0),
+                        "tx_bytes": p.get("TxBytes", 0),
+                        "cur_addr": p.get("CurAddr", "")
                     })
-                    peers = data.get("Peer", {})
-                    funnel_nodes_count = 0
-                    for p in peers.values():
-                        name = p.get("HostName", "device")
-                        if "funnel-ingress" in name.lower():
-                            funnel_nodes_count += 1
-                            continue
-                        nodes.append({
-                            "name": name,
-                            "dns": p.get("DNSName", "").rstrip("."),
-                            "ip": p.get("TailscaleIPs", [""])[0],
-                            "os": p.get("OS", "unknown"),
-                            "online": p.get("Online", False),
-                            "self": False,
-                            "active": p.get("Active", False),
-                            "rx_bytes": p.get("RxBytes", 0),
-                            "tx_bytes": p.get("TxBytes", 0),
-                            "cur_addr": p.get("CurAddr", "")
-                        })
-                    self._send_json({
-                        "status": "ok", 
-                        "nodes": nodes,
-                        "funnel": {
-                            "active": funnel_nodes_count > 0,
-                            "ingress_nodes": funnel_nodes_count
-                        }
-                    })
+                return {
+                    "status": "ok",
+                    "nodes": nodes,
+                    "funnel": {
+                        "active": funnel_nodes_count > 0,
+                        "ingress_nodes": funnel_nodes_count
+                    }
+                }, None
+            try:
+                payload, err = _ttl_cache_call("tailscale", 30, _fetch_tailscale)
+                if err is not None:
+                    self._send_json({"status": "error", "message": err}, 503)
                     return
+                self._send_json(payload)
+                return
             except Exception as e:
                 self._send_json({"status": "error", "message": str(e)}, 500)
                 return
 
-        # 3b. DOCKER CONTAINERS (reemplazo seguro de /api/portainer/)
+        # 3b. DOCKER CONTAINERS (reemplazo seguro de /api/portainer/, cacheado 15s)
         if path == "/api/v1/docker/containers":
-            containers, err = get_docker_containers()
+            containers, err = _ttl_cache_call("docker_containers", 15, get_docker_containers)
             if err is not None:
                 self._send_json({"status": "error", "error": err, "containers": []}, 503)
                 return
             self._send_json({"status": "ok", "containers": containers, "count": len(containers)})
             return
 
-        # 3c. WEATHER SERVER-SIDE VIA HA (reemplazo seguro de /api/ha/states)
+        # 3c. WEATHER SERVER-SIDE VIA OPEN-METEO (cacheado 10 min)
         if path == "/api/v1/weather":
-            weather, err = get_ha_weather()
+            weather, err = _ttl_cache_call("weather", 600, get_ha_weather)
             if err is not None:
                 self._send_json({
                     "status": "error",
@@ -3944,21 +4119,21 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 self._send_json({"status": "error", "container": container, "message": str(e), "lines": []}, 500)
                 return
 
-        # 5. DOCKER STORAGE REAL BREAKDOWN
+        # 5. DOCKER STORAGE REAL BREAKDOWN (cacheado 120s: docker system df tarda ~5s en SSD)
         if path == "/api/v1/docker/storage":
-            st = get_docker_storage()
+            st = _ttl_cache_call("docker_storage", 120, get_docker_storage)
             self._send_json(st)
             return
 
-        # 6. NETWORK ARP DEVICES DISCOVERY
+        # 6. NETWORK ARP DEVICES DISCOVERY (cacheado 20s)
         if path == "/api/v1/network/devices":
-            devs = get_network_devices()
+            devs = _ttl_cache_call("network_devices", 20, get_network_devices)
             self._send_json({"devices": devs, "count": len(devs)})
             return
 
-        # 7. LIST BACKUPS
+        # 7. LIST BACKUPS (cacheado 30s; invalidado en backup/gfs-purge)
         if path == "/api/v1/backups":
-            try:
+            def _list_backups():
                 files = []
                 for fname in sorted(os.listdir(BACKUP_DIR), reverse=True):
                     if fname.endswith(".tar.gz"):
@@ -3966,13 +4141,13 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                         st = os.stat(p)
                         size_mb = round(st.st_size / (1024 * 1024), 2)
                         date_str = fromtimestamp_ar(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                        
+
                         sha_path = p + ".sha256"
                         sha = ""
                         if os.path.exists(sha_path):
                             with open(sha_path, "r") as sf:
                                 sha = sf.read().split()[0]
-                                
+
                         files.append({
                             "filename": fname,
                             "size_bytes": st.st_size,
@@ -3980,7 +4155,9 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                             "date": date_str,
                             "sha256": sha
                         })
-                self._send_json({"backups": files})
+                return {"backups": files}
+            try:
+                self._send_json(_ttl_cache_call("backups_list", 30, _list_backups))
                 return
             except Exception as e:
                 print(f"[Backups List Error] {e}", file=sys.stderr)
@@ -4018,69 +4195,71 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 print(f"[Backups Download Error] {fname}: {exc}", file=sys.stderr)
                 return
 
-        # 9. SECURITY AUDIT & PORT SCAN + REAL FAIL2BAN
+        # 9. SECURITY AUDIT & PORT SCAN + REAL FAIL2BAN (cacheado 60s)
         if path == "/api/v1/security/audit":
-            ports = [22, 80, 443, 81, 3000, 3001, 8085, 8123, 9443]
-            open_ports = []
-            for p in ports:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                try:
-                    s.settimeout(0.3)
-                    result = s.connect_ex(("127.0.0.1", p))
-                    if result == 0:
-                        open_ports.append(p)
-                finally:
-                    s.close()
+            def _run_security_audit():
+                ports = [22, 80, 443, 81, 3000, 8085]
+                open_ports = []
+                for p in ports:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        s.settimeout(0.2)
+                        if s.connect_ex(("127.0.0.1", p)) == 0:
+                            open_ports.append(p)
+                    finally:
+                        s.close()
 
-            cert_days = None
-            cert_valid = False
-            cert_error = None
-            cert_path = "/home/santino/infra/data/santino_lab.crt"
-            if os.path.exists(cert_path):
-                try:
-                    res = subprocess.run(["openssl", "x509", "-enddate", "-noout", "-in", cert_path], capture_output=True, text=True, timeout=5)
-                    if res.returncode == 0 and "=" in res.stdout:
-                        date_str = res.stdout.strip().split("=", 1)[1].strip()
-                        exp = datetime.strptime(date_str, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-                        delta_days = (exp - datetime.now(timezone.utc)).days
-                        cert_days = max(0, delta_days)
-                        cert_valid = delta_days > 0
-                    else:
-                        cert_error = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:150]
+                cert_days = None
+                cert_valid = False
+                cert_error = None
+                cert_path = "/home/santino/infra/data/santino_lab.crt"
+                if os.path.exists(cert_path):
+                    try:
+                        res = subprocess.run(["openssl", "x509", "-enddate", "-noout", "-in", cert_path], capture_output=True, text=True, timeout=5)
+                        if res.returncode == 0 and "=" in res.stdout:
+                            date_str = res.stdout.strip().split("=", 1)[1].strip()
+                            exp = datetime.strptime(date_str, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+                            delta_days = (exp - datetime.now(timezone.utc)).days
+                            cert_days = max(0, delta_days)
+                            cert_valid = delta_days > 0
+                        else:
+                            cert_error = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:150]
+                            print(f"[Security Audit SSL Error] {cert_error}", file=sys.stderr)
+                    except Exception as exc:
+                        cert_error = f"{type(exc).__name__}: {exc}"
                         print(f"[Security Audit SSL Error] {cert_error}", file=sys.stderr)
-                except Exception as exc:
-                    cert_error = f"{type(exc).__name__}: {exc}"
-                    print(f"[Security Audit SSL Error] {cert_error}", file=sys.stderr)
-            else:
-                cert_error = "Certificado no encontrado"
-
-            vw_status = "unknown"
-            try:
-                vw_res = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", "vaultwarden"], capture_output=True, text=True, timeout=3)
-                if vw_res.returncode == 0 and vw_res.stdout.strip():
-                    vw_status = vw_res.stdout.strip()
                 else:
-                    vw_status = "unavailable"
-            except Exception as exc:
-                print(f"[Security Audit Vaultwarden Error] {exc}", file=sys.stderr)
+                    cert_error = "Certificado no encontrado"
 
-            f2b = get_fail2ban_status()
+                vw_status = "unknown"
+                try:
+                    vw_res = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", "vaultwarden"], capture_output=True, text=True, timeout=3)
+                    if vw_res.returncode == 0 and vw_res.stdout.strip():
+                        vw_status = vw_res.stdout.strip()
+                    else:
+                        vw_status = "unavailable"
+                except Exception as exc:
+                    print(f"[Security Audit Vaultwarden Error] {exc}", file=sys.stderr)
 
-            ssl_info = {
-                "domain": "*.santino.lab",
-                "days_remaining": cert_days,
-                "valid": cert_valid,
-                "tls_version": None
-            }
-            if cert_error:
-                ssl_info["error"] = cert_error
+                f2b = get_fail2ban_status()
 
-            self._send_json({
-                "ssl_certificate": ssl_info,
-                "open_ports": open_ports,
-                "fail2ban": f2b,
-                "vaultwarden_status": vw_status
-            })
+                ssl_info = {
+                    "domain": "*.santino.lab",
+                    "days_remaining": cert_days,
+                    "valid": cert_valid,
+                    "tls_version": None
+                }
+                if cert_error:
+                    ssl_info["error"] = cert_error
+
+                return {
+                    "ssl_certificate": ssl_info,
+                    "open_ports": open_ports,
+                    "fail2ban": f2b,
+                    "vaultwarden_status": vw_status
+                }
+
+            self._send_json(_ttl_cache_call("security_audit", 60, _run_security_audit))
             return
 
         # 10. MAINTENANCE STATUS
@@ -4088,9 +4267,9 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             self._send_json({"active": os.path.exists(MAINTENANCE_FLAG)})
             return
 
-        # 11. PI-HOLE LIVE METRICS
+        # 11. PI-HOLE LIVE METRICS (cacheado 30s; invalidado en pause/resume)
         if path == "/api/v1/pihole":
-            self._send_json(get_pihole_live_stats())
+            self._send_json(_ttl_cache_call("pihole", 30, get_pihole_live_stats))
             return
 
         # 11B. AGENT STATUS (Live Background Scraping State)
@@ -4110,77 +4289,75 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
             view = query.get("view", ["active"])[0]
             limit = min(300, int(query.get("limit", ["50"])[0]))
             
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
 
-            cols_query = """
-                f.id, f.target_id, t.name, f.timestamp, f.title, f.company, f.modality, f.summary, f.link, f.is_read, f.is_archived,
-                COALESCE(f.is_applied, 0), COALESCE(f.is_rejected, 0),
-                COALESCE(f.match_score, 0), COALESCE(f.match_reason, ''), COALESCE(f.missing_skills, ''), COALESCE(f.language, 'es'),
-                CASE WHEN f.generated_cv != '' THEN 1 ELSE 0 END,
-                CASE WHEN f.generated_cover_letter != '' THEN 1 ELSE 0 END,
-                CASE WHEN f.generated_cv_pdf != '' THEN 1 ELSE 0 END,
-                CASE WHEN f.generated_cover_letter_pdf != '' THEN 1 ELSE 0 END,
-                COALESCE(f.location, ''), COALESCE(f.verify_status, ''), COALESCE(f.verify_reason, ''), COALESCE(f.verified_at, 0)
-            """
+                # LENGTH() lee solo el header del registro sin traer MB de PDFs desde overflow pages.
+                cols_query = """
+                    f.id, f.target_id, t.name, f.timestamp, f.title, f.company, f.modality, f.summary, f.link, f.is_read, f.is_archived,
+                    COALESCE(f.is_applied, 0), COALESCE(f.is_rejected, 0),
+                    COALESCE(f.match_score, 0), COALESCE(f.match_reason, ''), COALESCE(f.missing_skills, ''), COALESCE(f.language, 'es'),
+                    CASE WHEN LENGTH(COALESCE(f.generated_cv, '')) > 0 THEN 1 ELSE 0 END,
+                    CASE WHEN LENGTH(COALESCE(f.generated_cover_letter, '')) > 0 THEN 1 ELSE 0 END,
+                    CASE WHEN LENGTH(COALESCE(f.generated_cv_pdf, '')) > 0 THEN 1 ELSE 0 END,
+                    CASE WHEN LENGTH(COALESCE(f.generated_cover_letter_pdf, '')) > 0 THEN 1 ELSE 0 END,
+                    COALESCE(f.location, ''), COALESCE(f.verify_status, ''), COALESCE(f.verify_reason, ''), COALESCE(f.verified_at, 0)
+                """
 
-            if view == "applied":
-                cur.execute(f"""
-                    SELECT {cols_query}
-                    FROM agent_findings f
-                    LEFT JOIN agent_targets t ON f.target_id = t.id
-                    WHERE f.is_applied = 1 AND f.is_archived = 0
-                    ORDER BY f.timestamp DESC
-                    LIMIT ?
-                """, (limit,))
-            elif view == "archived":
-                cur.execute(f"""
-                    SELECT {cols_query}
-                    FROM agent_findings f
-                    LEFT JOIN agent_targets t ON f.target_id = t.id
-                    WHERE f.is_archived = 1
-                    ORDER BY f.timestamp DESC
-                    LIMIT ?
-                """, (limit,))
-            elif view == "all":
-                cur.execute(f"""
-                    SELECT {cols_query}
-                    FROM agent_findings f
-                    LEFT JOIN agent_targets t ON f.target_id = t.id
-                    ORDER BY f.timestamp DESC
-                    LIMIT ?
-                """, (limit,))
-            else: # active (not archived)
-                cur.execute(f"""
-                    SELECT {cols_query}
-                    FROM agent_findings f
-                    LEFT JOIN agent_targets t ON f.target_id = t.id
-                    WHERE f.is_archived = ?
-                    ORDER BY f.timestamp DESC
-                    LIMIT ?
-                """, (is_archived, limit))
+                if view == "applied":
+                    cur.execute(f"""
+                        SELECT {cols_query}
+                        FROM agent_findings f
+                        LEFT JOIN agent_targets t ON f.target_id = t.id
+                        WHERE f.is_applied = 1 AND f.is_archived = 0
+                        ORDER BY f.timestamp DESC
+                        LIMIT ?
+                    """, (limit,))
+                elif view == "archived":
+                    cur.execute(f"""
+                        SELECT {cols_query}
+                        FROM agent_findings f
+                        LEFT JOIN agent_targets t ON f.target_id = t.id
+                        WHERE f.is_archived = 1
+                        ORDER BY f.timestamp DESC
+                        LIMIT ?
+                    """, (limit,))
+                elif view == "all":
+                    cur.execute(f"""
+                        SELECT {cols_query}
+                        FROM agent_findings f
+                        LEFT JOIN agent_targets t ON f.target_id = t.id
+                        ORDER BY f.timestamp DESC
+                        LIMIT ?
+                    """, (limit,))
+                else: # active (not archived)
+                    cur.execute(f"""
+                        SELECT {cols_query}
+                        FROM agent_findings f
+                        LEFT JOIN agent_targets t ON f.target_id = t.id
+                        WHERE f.is_archived = ?
+                        ORDER BY f.timestamp DESC
+                        LIMIT ?
+                    """, (is_archived, limit))
 
-            rows = cur.fetchall()
+                rows = cur.fetchall()
 
-            cur.execute("SELECT COUNT(*) FROM agent_findings")
-            total_scraped = cur.fetchone()[0]
+                cur.execute("""
+                    SELECT
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN is_read = 0 AND is_archived = 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN is_applied = 1 AND is_archived = 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN is_applied = 1 AND is_rejected = 1 AND is_archived = 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN is_applied = 1 AND COALESCE(is_rejected, 0) = 0 AND is_archived = 0 THEN 1 ELSE 0 END), 0)
+                    FROM agent_findings
+                """)
+                total_scraped, unread_count, applied_count, rejected_count, pending_count = cur.fetchone()
 
-            cur.execute("SELECT COUNT(*) FROM agent_findings WHERE is_read = 0 AND is_archived = 0")
-            unread_count = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM agent_findings WHERE is_applied = 1 AND is_archived = 0")
-            applied_count = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM agent_findings WHERE is_applied = 1 AND is_rejected = 1 AND is_archived = 0")
-            rejected_count = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM agent_findings WHERE is_applied = 1 AND is_rejected = 0 AND is_archived = 0")
-            pending_count = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*) FROM agent_targets WHERE active = 1")
-            active_targets_count = cur.fetchone()[0]
-
-            conn.close()
+                cur.execute("SELECT COUNT(*) FROM agent_targets WHERE active = 1")
+                active_targets_count = cur.fetchone()[0]
+            finally:
+                conn.close()
 
             findings = []
             for r in rows:
@@ -4865,6 +5042,60 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/v1/auth/login":
+            expected_pw = load_dashboard_password()
+            if not expected_pw:
+                self._send_json({"status": "ok", "authenticated": True})
+                return
+            client_ip = (self.headers.get("X-Real-IP") or self.client_address[0] or "unknown").strip()
+            now_ts = time.time()
+            with _login_attempts_lock:
+                recent = [t for t in _login_attempts.get(client_ip, []) if now_ts - t < _LOGIN_WINDOW_S]
+                if len(recent) >= _LOGIN_MAX_ATTEMPTS:
+                    self._send_json({"status": "error", "error": "Demasiados intentos. Esperá unos minutos."}, 429)
+                    return
+                _login_attempts[client_ip] = recent
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send_json({"status": "error", "error": "Content-Length inválido"}, 400)
+                return
+            if length <= 0 or length > 2048:
+                self._send_json({"status": "error", "error": "Solicitud inválida"}, 400)
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send_json({"status": "error", "error": "JSON inválido"}, 400)
+                return
+            provided_pw = str(body.get("password") or "")
+            if not hmac.compare_digest(provided_pw, expected_pw):
+                with _login_attempts_lock:
+                    _login_attempts.setdefault(client_ip, []).append(now_ts)
+                self._send_json({"status": "error", "error": "Contraseña incorrecta"}, 401)
+                return
+            exp_ts = int(now_ts) + _SESSION_TTL_S
+            token = _sign_session(exp_ts)
+            is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+            cookie = f"{_SESSION_COOKIE_NAME}={token}; Max-Age={_SESSION_TTL_S}; Path=/; HttpOnly; SameSite=Lax"
+            if is_https:
+                cookie += "; Secure"
+            self._send_json(
+                {"status": "ok", "authenticated": True, "expires_in_days": 90},
+                200,
+                extra_headers=[("Set-Cookie", cookie)],
+            )
+            return
+
+        if path == "/api/v1/auth/logout":
+            cookie = f"{_SESSION_COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+            self._send_json({"status": "ok", "authenticated": False}, 200, extra_headers=[("Set-Cookie", cookie)])
+            return
+
+        if not self._check_dashboard_auth():
+            return
+
         if path == "/api/v1/events" or path.startswith("/api/v1/events/"):
             return self._handle_event_radar("POST", parsed)
 
@@ -4908,6 +5139,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     print(f"[Action docker-restart Error] {container} exit {res.returncode}: {err}", file=sys.stderr)
                     self._send_json({"status": "error", "action": "docker_restart", "container": container, "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
                     return
+                _ttl_cache_invalidate("docker_containers", "docker_storage")
                 self._send_json({
                     "status": "ok",
                     "action": "docker_restart",
@@ -4932,6 +5164,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     self._send_json({"status": "error", "action": "docker_prune", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
                     return
                 _action_last_runs["docker_prune"] = now_ar().strftime("%d/%m %H:%M")
+                _ttl_cache_invalidate("docker_storage", "docker_containers")
                 self._send_json({
                     "status": "ok",
                     "action": "docker_prune",
@@ -5016,6 +5249,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                 if res_gfs.get("error"):
                     self._send_json({"status": "error", "action": "gfs_purge", "message": res_gfs["error"]}, 500)
                     return
+                _ttl_cache_invalidate("backups_list")
                 msg = f"Retención GFS aplicada: {res_gfs.get('kept', 0)} snapshots conservados, {res_gfs.get('deleted', 0)} obsoletos eliminados."
                 self._send_json({
                     "status": "ok",
@@ -5232,6 +5466,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     print(f"[Action backup Error] exit {res.returncode}: {err}", file=sys.stderr)
                     self._send_json({"status": "error", "action": "backup", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
                     return
+                _ttl_cache_invalidate("backups_list")
                 self._send_json({
                     "status": "ok",
                     "action": "backup",
@@ -5271,6 +5506,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     print(f"[Action pihole/pause Error] exit {res.returncode}: {err}", file=sys.stderr)
                     self._send_json({"status": "error", "action": "pause", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
                     return
+                _ttl_cache_invalidate("pihole")
                 self._send_json({
                     "status": "ok",
                     "action": "pause",
@@ -5294,6 +5530,7 @@ class HomelabAPIHandler(BaseHTTPRequestHandler):
                     print(f"[Action pihole/resume Error] exit {res.returncode}: {err}", file=sys.stderr)
                     self._send_json({"status": "error", "action": "resume", "message": err, "returncode": res.returncode, "timestamp": ts_str}, 500)
                     return
+                _ttl_cache_invalidate("pihole")
                 self._send_json({
                     "status": "ok",
                     "action": "resume",
@@ -5924,8 +6161,35 @@ def main():
 
     bind_host = _load_env_var("API_BIND_HOST", "127.0.0.1")
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((bind_host, PORT), HomelabAPIHandler)
+    server = None
+    for attempt in range(60):
+        try:
+            server = ThreadingHTTPServer((bind_host, PORT), HomelabAPIHandler)
+            break
+        except OSError as exc:
+            # En @reboot Docker puede tardar en crear la interfaz homelab-net (EADDRNOTAVAIL=99).
+            if getattr(exc, "errno", None) == 99 and attempt < 59:
+                print(f"[Boot] Esperando interfaz {bind_host} ({attempt + 1}/60)...", file=sys.stderr, flush=True)
+                time.sleep(3)
+                continue
+            raise
     server.daemon_threads = True
+
+    def _warm_caches_bg():
+        time.sleep(10)
+        for key, ttl, fn in (
+            ("ping_1111", 30, lambda: read_ping_ms("1.1.1.1")),
+            ("docker_containers", 15, get_docker_containers),
+            ("pihole", 30, get_pihole_live_stats),
+            ("weather", 600, get_ha_weather),
+            ("docker_storage", 120, get_docker_storage),
+        ):
+            try:
+                _ttl_cache_call(key, ttl, fn)
+            except Exception as exc:
+                print(f"[Cache Warm Warning] {key}: {exc}", file=sys.stderr)
+
+    threading.Thread(target=_warm_caches_bg, daemon=True).start()
     print(f"[*] Homelab Micro-API listening on http://{bind_host}:{PORT}...")
     try:
         server.serve_forever()

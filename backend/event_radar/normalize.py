@@ -72,6 +72,25 @@ TECH_WORDS = (
     "mvp", "gtm", "sistemas",
 )
 
+# Keywords dudosas: pasan el filtro rápido en `luma_discover` (si no chocan con
+# NON_TECH_BLOCKLIST) para que Claude Haiku decida uno por uno si realmente son
+# eventos tech útiles.
+DOUBTFUL_WORDS = (
+    "startup", "startups", "founder", "founders", "product", "producto",
+    "demo day", "demo night", "pitch", "vc", "vcs", "venture", "builders",
+    "mvp", "gtm", "innovacion", "emprendedores", "emprendimiento",
+    "networking", "comunidad", "workshop", "bootcamp", "summit", "conferencia",
+    "charla", "meetup", "after",
+)
+
+# Descarte inmediato si no hay una keyword tech confirmada en el evento.
+NON_TECH_BLOCKLIST = (
+    "yoga", "meditacion", "astrologia", "tarot", "reiki", "cumbia", "reggaeton",
+    "after office", "baile", "salsa", "bachata", "stand up", "teatro", "ceramica",
+    "cata de vinos", "running club", "pilates", "breathwork", "fiesta", "dj set",
+    "party", "wrap party", "turismo", "climate coffee", "outdoor yoga", "picnic",
+)
+
 # R21
 ONLINE_WORDS = ("online", "virtual", "remoto", "zoom", "streaming")
 NEXA_ALLOWED_EVENT_TYPES = ("presencial", "hibrido")   # comparado sin tildes
@@ -302,14 +321,23 @@ def is_online(raw: RawEvent) -> bool:
 
 
 def tech_relevant(raw: RawEvent, source: Any) -> bool:
-    """Relevancia tech: solo filtra `luma_discover`. Pasa si la keyword de la
-    fuente (su nombre) es tech o si título, descripción o calendario lo son."""
+    """Relevancia tech (Nivel 1) en `luma_discover`.
+
+    Ya no confía a ciegas en el nombre/keyword de la fuente porque Luma
+    discover devuelve eventos generales de Buenos Aires bajo cualquier query.
+    Pasa si título, descripción o calendario tienen una keyword tech confirmada,
+    o una keyword dudosa (para revisión posterior con Claude Haiku) sin caer en
+    la blocklist no-tech.
+    """
     if _src(source, "kind") != "luma_discover":
         return True
-    if _any(_haystack((_src(source, "name"),), split_camel=True), TECH_WORDS):
-        return True
     cal = raw.calendar.get("name") if isinstance(raw.calendar, dict) else None
-    return _any(_haystack((raw.title, raw.description, cal), split_camel=True), TECH_WORDS)
+    hay = _haystack((raw.title, raw.description, cal), split_camel=True)
+    if _any(hay, TECH_WORDS):
+        return True
+    if _any(hay, NON_TECH_BLOCKLIST):
+        return False
+    return _any(hay, DOUBTFUL_WORDS)
 
 
 def nexa_type_excluded(raw: RawEvent) -> bool:

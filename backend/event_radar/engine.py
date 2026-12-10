@@ -49,7 +49,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from . import alerts, net, normalize, schema, sources_fase2, sources_mvd, store, timeutil
+from . import ai_filter, alerts, net, normalize, schema, sources_fase2, sources_mvd, store, timeutil
 from .context import RadarContext, connect
 from .model import Event, SourceResult
 
@@ -100,6 +100,7 @@ def configure(db_path: str, alert_fn: Callable[..., bool],
         sleep=time.sleep,
         log=log_fn,
         rng=random.Random(),
+        ai_reviewer=ai_filter.review_new_events,
     )
     _default_ctx = ctx
     return ctx
@@ -558,6 +559,12 @@ def _run_pass_locked(ctx: RadarContext, trigger: str) -> dict:
                                                          acc.seen_by_group, now), 0)
         _final_step(ctx, conn, "candidatos",
                     lambda: store.update_candidates(conn, acc.discover_events, now), None)
+        if ctx.ai_reviewer is not None and acc.new_ids:
+            _final_step(
+                ctx, conn, "haiku",
+                lambda: ctx.ai_reviewer(conn, sorted(acc.new_ids), ctx.now(), log=ctx.log),
+                None,
+            )
         seeding = _final_step(ctx, conn, "siembra", lambda: alerts.is_seeding(conn), False)
         pushes = _final_step(ctx, conn, "push",
                              lambda: alerts.run_pushes(ctx, conn, seeding=seeding,

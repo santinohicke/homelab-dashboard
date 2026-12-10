@@ -38,11 +38,13 @@ const EMPTY_STATS = {
   active_targets_count: 0,
 };
 
+let _radarCache = null;
+
 export default function AgentRadar() {
-  const [findings, setFindings] = useState([]);
-  const [targets, setTargets] = useState([]);
-  const [stats, setStats] = useState(EMPTY_STATS);
-  const [loading, setLoading] = useState(true);
+  const [findings, setFindings] = useState(() => _radarCache?.findings || []);
+  const [targets, setTargets] = useState(() => _radarCache?.targets || []);
+  const [stats, setStats] = useState(() => _radarCache?.stats || EMPTY_STATS);
+  const [loading, setLoading] = useState(() => !_radarCache);
   const [error, setError] = useState(null);
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -162,23 +164,26 @@ export default function AgentRadar() {
         setFindings(list);
         setTargets(tList);
 
+        let nextStats;
         if (fData.stats) {
-          setStats({
+          nextStats = {
             ...fData.stats,
             active_targets_count: tList.filter((t) => t.active).length,
-          });
+          };
         } else {
           const applied = list.filter((f) => f.is_applied).length;
           const rejected = list.filter((f) => f.is_applied && f.is_rejected).length;
-          setStats({
+          nextStats = {
             total_scraped: fData.total_count ?? list.length,
             unread_count: fData.unread_count ?? list.filter((f) => !f.is_read).length,
             applied_count: applied,
             rejected_count: rejected,
             pending_count: Math.max(0, applied - rejected),
             active_targets_count: tList.filter((t) => t.active).length,
-          });
+          };
         }
+        setStats(nextStats);
+        _radarCache = { findings: list, targets: tList, stats: nextStats };
         setError(null);
       } catch (err) {
         if (err.name === "AbortError") return;

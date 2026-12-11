@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from "react";
 import {
-  Activity, Server, Cpu, HardDrive, Shield, Lock, Zap, Radio,
+  Activity, Server, Cpu, HardDrive, Shield, Lock, Zap,
   RefreshCw, Clock, Layers, Sliders, Play, Pause, Radar, Thermometer,
   ArrowUpRight, CloudSun, AlertTriangle, Share2, CalendarDays, CheckCircle2, Wifi
 } from "lucide-react";
@@ -8,16 +8,31 @@ import {
   PageHeader, MetricTile, StatusBadge, ActionButton, NoticeBanner, BottomTabBar
 } from "./components/ui/index.js";
 import DockerRack3D from "./components/DockerRack3D.jsx";
-import AgentRadar from "./AgentRadar.jsx";
-import EventRadar from "./EventRadar.jsx";
-import DropZone from "./DropZone.jsx";
-import HomelabMetricsObservatory from "./MetricsObservatory.jsx";
-import NetworkSecurityPanel from "./NetworkSecurityPanel.jsx";
-import BackupsManager from "./BackupsManager.jsx";
-import AIObservatory from "./AIObservatory.jsx";
 import {
   fetchJson, formatApiError, formatArgentinaTime, useVisibilityPolling
 } from "./utils/polling.js";
+
+const AgentRadar = lazy(() => import("./AgentRadar.jsx"));
+const EventRadar = lazy(() => import("./EventRadar.jsx"));
+const DropZone = lazy(() => import("./DropZone.jsx"));
+const HomelabMetricsObservatory = lazy(() => import("./MetricsObservatory.jsx"));
+const NetworkSecurityPanel = lazy(() => import("./NetworkSecurityPanel.jsx"));
+const BackupsManager = lazy(() => import("./BackupsManager.jsx"));
+const AIObservatory = lazy(() => import("./AIObservatory.jsx"));
+
+function TabLoadingFallback() {
+  return (
+    <div className="hl-surface rounded-2xl p-6 space-y-3 animate-pulse" aria-busy="true">
+      <div className="h-5 w-44 rounded-lg bg-white/10" />
+      <div className="h-3 w-72 max-w-full rounded-lg bg-white/[0.06]" />
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+        <div className="h-24 rounded-xl bg-white/[0.05]" />
+        <div className="h-24 rounded-xl bg-white/[0.05]" />
+        <div className="h-24 rounded-xl bg-white/[0.05]" />
+      </div>
+    </div>
+  );
+}
 
 const PRIMARY_TABS = [
   { id: "control", label: "Inicio", shortLabel: "Inicio", icon: Sliders },
@@ -42,30 +57,6 @@ const SERVICES = [
     url: "https://vault.santino.lab",
     icon: Lock,
     well: "bg-sky-400/15 text-sky-300 border-sky-400/30 shadow-[0_0_16px_-4px_rgba(56,189,248,0.4)]",
-  },
-  {
-    name: "Home Assistant",
-    desc: "Domótica y sensores",
-    domain: "ha.santino.lab",
-    url: "https://ha.santino.lab",
-    icon: Zap,
-    well: "bg-cyan-400/15 text-cyan-300 border-cyan-400/30 shadow-[0_0_16px_-4px_rgba(34,211,238,0.42)]",
-  },
-  {
-    name: "Uptime Kuma",
-    desc: "Monitoreo de disponibilidad",
-    domain: "kuma.santino.lab",
-    url: "https://kuma.santino.lab",
-    icon: Activity,
-    well: "bg-emerald-400/15 text-emerald-300 border-emerald-400/30 shadow-[0_0_16px_-4px_rgba(52,211,153,0.4)]",
-  },
-  {
-    name: "Portainer CE",
-    desc: "Gestión de Docker",
-    domain: "portainer.santino.lab",
-    url: "https://portainer.santino.lab",
-    icon: Radio,
-    well: "bg-cyan-400/15 text-cyan-300 border-cyan-400/30 shadow-[0_0_16px_-4px_rgba(34,211,238,0.42)]",
   },
   {
     name: "Pi-hole Admin",
@@ -180,7 +171,10 @@ export function AppleIslandDesign() {
   const [piholePaused, setPiholePaused] = useState(false);
   const [piholeBusy, setPiholeBusy] = useState(false);
   const [dockerStorage, setDockerStorage] = useState(null);
-  const [kumaMonitors, setKumaMonitors] = useState(null);
+  const activeTabRef = useRef(activeTab);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   // Estimador Electrico (conservado tal cual su logica original)
   const [tariffKwhArs, setTariffKwhArs] = useState(135);
@@ -245,15 +239,16 @@ export function AppleIslandDesign() {
     }
   }, []);
 
-  useVisibilityPolling(loadSystem, 8000, true);
+  useVisibilityPolling(loadSystem, 15000, true);
 
-  // Metadatos reales de Dynamic Island y barra superior (clima, tailscale, conteo contenedores)
+  // Metadatos reales de Dynamic Island y barra superior (clima, tailscale; Docker lo aporta DockerRack3D en Inicio)
   const loadHeaderMeta = useCallback(async (signal) => {
     try {
+      const needDocker = activeTabRef.current !== "control";
       const [wRes, tsRes, dkRes] = await Promise.all([
         fetchJson("/api/v1/weather", { signal }),
         fetchJson("/api/v1/tailscale", { signal }),
-        fetchJson("/api/v1/docker/containers", { signal }),
+        needDocker ? fetchJson("/api/v1/docker/containers", { signal }) : Promise.resolve(null),
       ]);
       if (wRes.ok && wRes.data && wRes.data.temp !== undefined && wRes.data.temp !== null) {
         setWeather(wRes.data);
@@ -264,7 +259,7 @@ export function AppleIslandDesign() {
         const selfNode = tsRes.data.nodes.find((n) => n.self) || null;
         setTailscaleSelf(selfNode);
       }
-      if (dkRes.ok && Array.isArray(dkRes.data?.containers)) {
+      if (dkRes && dkRes.ok && Array.isArray(dkRes.data?.containers)) {
         const list = dkRes.data.containers;
         const running = list.filter(
           (c) => String(c.state || "").toLowerCase() === "running" || /^up\b/i.test(String(c.status || ""))
@@ -276,14 +271,13 @@ export function AppleIslandDesign() {
     }
   }, []);
 
-  useVisibilityPolling(loadHeaderMeta, 45000, true);
+  useVisibilityPolling(loadHeaderMeta, 120000, true);
 
   const loadHomeWidgets = useCallback(async (signal) => {
     try {
-      const [piRes, stRes, kumaRes] = await Promise.all([
+      const [piRes, stRes] = await Promise.all([
         fetchJson("/api/v1/pihole", { signal }),
         fetchJson("/api/v1/docker/storage", { signal }),
-        fetchJson(`/kuma-status.json?t=${Date.now()}`, { signal }),
       ]);
       if (piRes.ok && piRes.data) {
         setPiholeStats(piRes.data);
@@ -294,15 +288,12 @@ export function AppleIslandDesign() {
       if (stRes.ok && stRes.data) {
         setDockerStorage(stRes.data);
       }
-      if (kumaRes.ok && Array.isArray(kumaRes.data?.monitors)) {
-        setKumaMonitors(kumaRes.data.monitors);
-      }
     } catch (err) {
       if (err.name === "AbortError") return;
     }
   }, []);
 
-  useVisibilityPolling(loadHomeWidgets, 15000, activeTab === "control");
+  useVisibilityPolling(loadHomeWidgets, 60000, activeTab === "control");
 
   const toggleMaintenanceMode = async () => {
     if (maintenanceBusy) return;
@@ -769,11 +760,6 @@ export function AppleIslandDesign() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                     {SERVICES.map((s) => {
                       const Icon = s.icon;
-                      const kumaMatch = Array.isArray(kumaMonitors)
-                        ? kumaMonitors.find((m) =>
-                            String(m.name || "").toLowerCase().includes(s.name.split(" ")[0].toLowerCase())
-                          )
-                        : null;
                       return (
                         <a
                           key={s.name}
@@ -807,11 +793,6 @@ export function AppleIslandDesign() {
                             <span className="text-[var(--text-muted)] group-hover:text-[var(--text-secondary)] transition-colors truncate">
                               {s.domain}
                             </span>
-                            {kumaMatch && typeof kumaMatch.ping === "number" && (
-                              <span className="text-emerald-300 font-semibold tabular-nums shrink-0">
-                                {Math.round(kumaMatch.ping)} ms
-                              </span>
-                            )}
                           </div>
                         </a>
                       );
@@ -1077,13 +1058,25 @@ export function AppleIslandDesign() {
             )}
 
             {/* TAB 2: PASANTIAS */}
-            {activeTab === "radar" && <AgentRadar />}
+            {activeTab === "radar" && (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <AgentRadar />
+              </Suspense>
+            )}
 
             {/* TAB 3: EVENTOS */}
-            {activeTab === "eventos" && <EventRadar />}
+            {activeTab === "eventos" && (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <EventRadar />
+              </Suspense>
+            )}
 
             {/* TAB 4: DROPZONE */}
-            {activeTab === "dropzone" && <DropZone />}
+            {activeTab === "dropzone" && (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <DropZone />
+              </Suspense>
+            )}
 
             {/* TAB 5: SISTEMA */}
             {activeTab === "system" && (
@@ -1120,12 +1113,14 @@ export function AppleIslandDesign() {
                   })}
                 </div>
 
-                {systemSubTab === "telemetry" && (
-                  <HomelabMetricsObservatory systemStats={systemStats} />
-                )}
-                {systemSubTab === "network" && <NetworkSecurityPanel />}
-                {systemSubTab === "backups" && <BackupsManager />}
-                {systemSubTab === "ai" && <AIObservatory />}
+                <Suspense fallback={<TabLoadingFallback />}>
+                  {systemSubTab === "telemetry" && (
+                    <HomelabMetricsObservatory systemStats={systemStats} />
+                  )}
+                  {systemSubTab === "network" && <NetworkSecurityPanel />}
+                  {systemSubTab === "backups" && <BackupsManager />}
+                  {systemSubTab === "ai" && <AIObservatory />}
+                </Suspense>
               </div>
             )}
           </TabErrorBoundary>
@@ -1142,6 +1137,154 @@ export function AppleIslandDesign() {
   );
 }
 
+function AuthGate({ children }) {
+  const [authState, setAuthState] = useState("checking"); // checking | login | ok | offline
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [checkTick, setCheckTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    fetch("/api/v1/auth/status", { credentials: "same-origin", signal: ctrl.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active) return;
+        if (data && data.auth_required && !data.authenticated) {
+          setAuthState("login");
+        } else {
+          setAuthState("ok");
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (err && err.name === "AbortError") {
+          setAuthState("offline");
+        } else {
+          setAuthState("ok");
+        }
+      })
+      .finally(() => clearTimeout(timer));
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [checkTick]);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!password || submitting) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      const res = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || "Contraseña incorrecta");
+        return;
+      }
+      setPassword("");
+      setAuthState("ok");
+    } catch {
+      setError("No se pudo conectar con el servidor");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (authState === "checking") {
+    return (
+      <div className="min-h-screen flex items-center justify-center px-4">
+        <div className="text-xs text-[var(--text-muted)]">Verificando sesión...</div>
+      </div>
+    );
+  }
+
+  if (authState === "offline") {
+    return (
+      <div className="min-h-screen flex items-center justify-center px-4">
+        <div className="hl-surface w-full max-w-sm rounded-2xl p-6 text-center space-y-3">
+          <p className="text-sm text-white font-medium">El servidor demoró demasiado en responder</p>
+          <p className="text-xs text-[var(--text-muted)]">
+            No se pudo verificar la sesión en 10 segundos.
+          </p>
+          <ActionButton
+            variant="primary"
+            icon={RefreshCw}
+            onClick={() => {
+              setAuthState("checking");
+              setCheckTick((n) => n + 1);
+            }}
+          >
+            Reintentar
+          </ActionButton>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === "login") {
+    return (
+      <div className="min-h-screen flex items-center justify-center px-4">
+        <form
+          onSubmit={handleSubmit}
+          className="hl-surface w-full max-w-sm rounded-2xl p-6 space-y-4"
+        >
+          <div className="space-y-1">
+            <h1 className="text-lg font-semibold text-white tracking-tight">Homelab Panel</h1>
+            <p className="text-xs text-[var(--text-secondary)]">
+              La sesión se recuerda por 90 días en este dispositivo.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <label htmlFor="hl-pass" className="block text-xs font-medium text-[var(--text-secondary)]">
+              Contraseña
+            </label>
+            <input
+              id="hl-pass"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Ingresá tu contraseña"
+              className="w-full min-h-[44px] px-3.5 rounded-xl bg-white/[0.05] border border-white/15 text-base sm:text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-white/35"
+              autoFocus
+            />
+          </div>
+          {error && (
+            <p role="alert" className="text-xs text-[var(--status-danger-fg)]">
+              {error}
+            </p>
+          )}
+          <ActionButton
+            type="submit"
+            variant="primary"
+            loading={submitting}
+            disabled={!password}
+            className="w-full"
+          >
+            Entrar
+          </ActionButton>
+        </form>
+      </div>
+    );
+  }
+
+  return children;
+}
+
 export default function App() {
-  return <AppleIslandDesign />;
+  return (
+    <AuthGate>
+      <AppleIslandDesign />
+    </AuthGate>
+  );
 }

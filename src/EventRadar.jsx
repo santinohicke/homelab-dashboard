@@ -145,6 +145,7 @@ const readJson = async (res) => {
 const postJson = async (path, body) => {
   const res = await fetch(`${API}${path}`, {
     method: "POST",
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}),
   });
@@ -636,21 +637,23 @@ function SourcesPanel({ dataVersion, runStatus, onRun, runMsg }) {
 // ============================================================================
 // Vista principal (unificada con AgentRadar sobre PageHeader + SearchFilterBar + FeedCard)
 // ============================================================================
+let _eventsCache = null;
+
 export default function EventRadar() {
   const [viewMode, setViewMode] = useState("proximos"); // "proximos" | "inscripciones" | "descartados" | "fuentes"
   const [category, setCategory] = useState("todos");
   const [searchQuery, setSearchQuery] = useState("");
 
-  const [events, setEvents] = useState([]);
-  const [counts, setCounts] = useState({});
-  const [lastPass, setLastPass] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [events, setEvents] = useState(() => _eventsCache?.events || []);
+  const [counts, setCounts] = useState(() => _eventsCache?.counts || {});
+  const [lastPass, setLastPass] = useState(() => _eventsCache?.lastPass || null);
+  const [loading, setLoading] = useState(() => !_eventsCache);
   const [error, setError] = useState(null);
   const [retry, setRetry] = useState(0);
   const [dataVersion, setDataVersion] = useState(0);
   const [runStatus, setRunStatus] = useState(null);
   const [runMsg, setRunMsg] = useState(null);
-  const [registered, setRegistered] = useState([]);
+  const [registered, setRegistered] = useState(() => _eventsCache?.registered || []);
   const [dismissed, setDismissed] = useState([]);
   const [actionMsg, setActionMsg] = useState(null);
 
@@ -746,7 +749,7 @@ export default function EventRadar() {
     const ctrl = new AbortController();
 
     const getJson = (url) =>
-      fetch(url, { signal: ctrl.signal }).then(async (res) => {
+      fetch(url, { credentials: "same-origin", signal: ctrl.signal }).then(async (res) => {
         const data = await readJson(res);
         if (!res.ok || !data) throw new Error(apiErrorText(res.status, data));
         return data;
@@ -764,10 +767,17 @@ export default function EventRadar() {
           viewMode === "descartados" ? getJson(`${API}/dismissed`) : Promise.resolve(null),
         ]);
 
-        setEvents(Array.isArray(evData.events) ? evData.events : []);
-        setRegistered(Array.isArray(evData.registered) ? evData.registered : []);
-        setCounts(evData.counts || {});
-        setLastPass(evData.last_pass || null);
+        const nextEvents = Array.isArray(evData.events) ? evData.events : [];
+        const nextReg = Array.isArray(evData.registered) ? evData.registered : [];
+        const nextCounts = evData.counts || {};
+        const nextLastPass = evData.last_pass || null;
+        setEvents(nextEvents);
+        setRegistered(nextReg);
+        setCounts(nextCounts);
+        setLastPass(nextLastPass);
+        if (viewMode === "proximos" && category === "todos") {
+          _eventsCache = { events: nextEvents, registered: nextReg, counts: nextCounts, lastPass: nextLastPass };
+        }
         if (disData) {
           setDismissed(Array.isArray(disData.events) ? disData.events : []);
         }

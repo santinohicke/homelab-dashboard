@@ -141,7 +141,7 @@ export default function DockerRack3D({ onContainersUpdate }) {
     [onContainersUpdate]
   );
 
-  useVisibilityPolling(loadContainers, 12000, true);
+  useVisibilityPolling(loadContainers, 30000, true);
 
   const selectedContainer = selectedName
     ? containers.find((c) => c.name === selectedName) || null

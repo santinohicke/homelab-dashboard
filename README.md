@@ -268,9 +268,10 @@ En cumplimiento estricto con las especificaciones de seguridad de Apple WebKit:
 
 ---
 
-## Auditoría y Mitigaciones de Seguridad (Octubre 2026)
+## Auditoría y Optimizaciones (Octubre - Diciembre 2026)
 * **Inmunidad a PHP2Shell (CVE-2026-109618 / CVE-2026-109619)**: El ecosistema opera sin PHP, PHP-FPM ni módulos FastCGI. La totalidad de servicios son SPA React servidos por Nginx Alpine estático y microservicios nativos en Python, Go, Rust y Node.js.
 * **Blindaje TLS / CAs Intermedias eMudhra**: Certificados públicos emitidos exclusivamente por Let's Encrypt (CN = YE1) en Tailscale Ingress y CA privada local para la LAN. Almacenes `ca-certificates` del host y `certifi` actualizados con listas de revocación activas.
+* **Optimización de Carga y Polling (Diciembre 2026)**: Code-splitting de vistas secundarias con `React.lazy` y chunk `vendor-react` inmutable, caché stale-while-revalidate en radares, polling no bloqueante sin abortos de requests en vuelo y sesión persistente con cookie `HttpOnly`.
 
 ---
 
